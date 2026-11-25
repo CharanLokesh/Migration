@@ -1,6 +1,6 @@
 name: Deploy console
 
-# Manual only. Runs from main, never on push or pull request.
+# Manual only. Runs from dev, never on push or pull request.
 on:
   workflow_dispatch:
 
@@ -9,7 +9,7 @@ permissions:
   id-token: write
 
 concurrency:
-  group: deploy-production
+  group: deploy-dev
   cancel-in-progress: false
 
 env:
@@ -21,10 +21,10 @@ jobs:
     name: Test
     runs-on: ubuntu-latest
     steps:
-      - name: Refuse to run from any branch except main
+      - name: Refuse to run from any branch except dev
         run: |
-          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
-            echo "This pipeline deploys main only. Current ref: $GITHUB_REF"
+          if [ "$GITHUB_REF" != "refs/heads/dev" ]; then
+            echo "This pipeline deploys dev only. Current ref: $GITHUB_REF"
             exit 1
           fi
       - uses: actions/checkout@v4
@@ -39,10 +39,10 @@ jobs:
         run: PYTHONPATH=src python -m pytest -q tests
 
   deploy:
-    name: Deploy to production
+    name: Deploy to dev
     needs: test
     runs-on: ubuntu-latest
-    environment: production
+    environment: dev
     steps:
       - uses: actions/checkout@v4
       - name: Package the function (same layout as DEPLOY.md)
