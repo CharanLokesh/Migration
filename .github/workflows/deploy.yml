@@ -64,7 +64,7 @@ jobs:
           aws lambda wait function-updated --function-name "$FUNCTION_NAME"
       - name: Smoke test
         env:
-          FUNCTION_URL: ${{ vars.FUNCTION_URL }}
+          FUNCTION_URL: ${{ secrets.FUNCTION_URL }}
         run: |
           status=$(curl -s -o /tmp/login.html -w "%{http_code}" "${FUNCTION_URL%/}/login")
           echo "GET /login returned $status"
