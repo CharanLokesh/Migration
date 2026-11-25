@@ -1,0 +1,621 @@
+"""Screens for the migration console.
+
+Each project shows one step. The rest of the work stays in the progress bar
+until it is the thing the person has to do.
+"""
+
+from __future__ import annotations
+
+import html
+import json
+from pathlib import Path
+
+CSS = Path(__file__).parent / "static" / "app.css"
+
+FLOW = [
+    ("servers", "Servers", {"created", "discovering"}),
+    ("plan", "Plan", {"plan_ready"}),
+    ("copy", "Copy", {"replicating"}),
+    ("test", "Test", {"testing"}),
+    ("switch", "Switch", {"ready_for_cutover", "cutover_launched"}),
+]
+
+STAGE_LABEL = {
+    "created": "Add servers",
+    "discovering": "Reading servers",
+    "plan_ready": "Review the plan",
+    "replicating": "Copying disks",
+    "testing": "Test running",
+    "ready_for_cutover": "Ready to switch",
+    "cutover_launched": "Switched",
+}
+
+REGIONS = [
+    ("ap-south-1", "Mumbai"),
+    ("us-east-1", "N. Virginia"),
+    ("us-west-2", "Oregon"),
+    ("eu-west-1", "Ireland"),
+    ("ap-southeast-1", "Singapore"),
+]
+REGION_NAMES = dict(REGIONS)
+
+
+def e(value) -> str:
+    return html.escape("" if value is None else str(value))
+
+
+def page(title: str, body: str, signed_in: bool = True) -> str:
+    logout = (
+        '<form method="post" action="/logout"><button class="ghost" type="submit">Sign out</button></form>'
+        if signed_in
+        else ""
+    )
+    return f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{e(title)}</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,520;9..144,640&family=Outfit:wght@400;500;600&display=swap">
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<header class="top"><a class="mark" href="/">Migrate</a>{logout}</header>
+<main>{body}</main>
+<script>
+document.querySelectorAll("[data-copy]").forEach(function (button) {{
+  button.addEventListener("click", function () {{
+    var node = document.getElementById(button.getAttribute("data-copy"));
+    if (!node) return;
+    navigator.clipboard.writeText(node.innerText).then(function () {{
+      var original = button.textContent;
+      button.textContent = "Copied";
+      setTimeout(function () {{ button.textContent = original; }}, 1400);
+    }});
+  }});
+}});
+</script>
+</body>
+</html>"""
+
+
+def login_page(message: str = "") -> str:
+    banner = f'<p class="alert bad">{e(message)}</p>' if message else ""
+    body = f"""
+    <section class="gate">
+      <div class="panel">
+        <p class="kicker">Migrate</p>
+        <h1>Sign in</h1>
+        <p class="help">This is the console for the migrations you run.</p>
+        {banner}
+        <form method="post" action="/login">
+          <label for="password">Password</label>
+          <input id="password" name="password" type="password" autocomplete="current-password" required>
+          <div class="actions"><button class="primary" type="submit">Continue</button></div>
+        </form>
+      </div>
+    </section>"""
+    return page("Sign in", body, signed_in=False)
+
+
+def home_page(projects: list[dict], message: str = "") -> str:
+    banner = f'<p class="alert bad">{e(message)}</p>' if message else ""
+    options = "".join(
+        f'<option value="{e(code)}">{e(name)}</option>' for code, name in REGIONS
+    )
+    if projects:
+        items = "".join(
+            f"""<a class="migration" href="/projects/{e(item['project_id'])}">
+              <div><strong>{e(item['company'])}</strong><span>{e(item['name'])} · {e(REGION_NAMES.get(item['region'], item['region']))}</span></div>
+              <span class="chip">{e(STAGE_LABEL.get(item['stage'], item['stage']))}</span>
+            </a>"""
+            for item in projects
+        )
+        listing = f'<div class="migrations">{items}</div>'
+    else:
+        listing = '<div class="empty">When you start a migration, it will wait here until the move is finished.</div>'
+    body = f"""
+    <section class="home">
+      <div class="lede">
+        <h1>Move their servers into their AWS account.</h1>
+        <p>One client, a handful of machines, and a plan you can read before anything is created.</p>
+        {listing}
+      </div>
+      <div class="panel">
+        <p class="kicker">New migration</p>
+        <h2>Who is moving?</h2>
+        <p class="help">Use the AWS account the new servers should live in.</p>
+        {banner}
+        <form method="post" action="/projects">
+          <label for="company">Client</label>
+          <input id="company" name="company" type="text" placeholder="Northwind" required>
+          <label for="name">Name for this move</label>
+          <input id="name" name="name" type="text" placeholder="Production shop" required>
+          <label for="region">Where in AWS</label>
+          <select id="region" name="region">{options}</select>
+          <label for="account_id">Their AWS account ID</label>
+          <input id="account_id" name="account_id" type="text" inputmode="numeric" placeholder="123456789012" required>
+          <div class="actions"><button class="primary" type="submit">Start migration</button></div>
+        </form>
+      </div>
+    </section>"""
+    return page("Migrate", body)
+
+
+def project_page(view: dict) -> str:
+    project = view["project"]
+    stage = project["stage"]
+    current = next(i for i, (_key, _label, stages) in enumerate(FLOW) if stage in stages)
+    steps = []
+    for index, (_key, label, _stages) in enumerate(FLOW):
+        state = "done" if index < current else "now" if index == current else ""
+        steps.append(f'<li><span class="step {state}"><span class="num">{index + 1}</span>{e(label)}</span></li>')
+    error = f'<p class="alert bad">{e(project.get("last_error"))}</p>' if project.get("last_error") else ""
+    if project.get("advice"):
+        error += (
+            '<section class="advice"><p class="kicker">Troubleshooting</p>'
+            f"<p>{e(project['advice'])}</p></section>"
+        )
+    events = "".join(
+        f"<li>{e(item.get('message'))}</li>" for item in view["events"]
+    ) or "<li>Nothing has happened yet.</li>"
+    body = f"""
+    <p><a class="back" href="/">All migrations</a></p>
+    <div class="project-head">
+      <p class="kicker">{e(project['company'])}</p>
+      <h1>{e(project['name'])}</h1>
+      <p class="help">Account {e(project['account_id'])} · {e(REGION_NAMES.get(project['region'], project['region']))}</p>
+    </div>
+    <ol class="steps">{''.join(steps)}</ol>
+    <p class="steps-compact">Step {current + 1} of {len(FLOW)} · {e(FLOW[current][1])}</p>
+    {error}
+    {_step(view)}
+    <details class="history">
+      <summary>What has happened</summary>
+      <ul>{events}</ul>
+    </details>"""
+    return page(project["name"], body)
+
+
+def _step(view: dict) -> str:
+    stage = view["project"]["stage"]
+    if stage in {"created", "discovering"}:
+        return _servers(view)
+    if stage == "plan_ready":
+        return _plan(view)
+    if stage == "replicating":
+        return _copy(view)
+    if stage == "testing":
+        return _test(view)
+    if stage == "ready_for_cutover":
+        return _switch(view)
+    return _done(view)
+
+
+def _servers(view: dict) -> str:
+    project = view["project"]
+    waiting = ""
+    if not view["servers"]:
+        waiting = '<p class="empty">Waiting for a server. Leave this page open, or come back after the reporter has run.</p>'
+    else:
+        waiting = f"""
+        <div class="table-wrap">
+        <table>
+          <thead><tr><th>Server</th><th>Profile</th><th>Workloads</th><th>Replication readiness</th></tr></thead>
+          <tbody>{_inventory_rows(view["servers"])}</tbody>
+        </table>
+        </div>
+        <form method="post" action="/projects/{e(project['pk'])}/plan">
+          <div class="actions"><button class="primary" type="submit">Build the plan</button></div>
+        </form>"""
+    local = ""
+    if view["localhost"]:
+        local = '<p class="alert info">This command only works on this computer. After hosting, it will use the public address.</p>'
+    return f"""
+    <section class="stage">
+      <p class="kicker">Step 1</p>
+      <h2>Put the reporter on each server</h2>
+      <p class="help">{e(view['day_note'])} It reads CPU, memory, disk, open ports, and which servers talk to each other. It does not copy files. {e(view['sizing_hint'])}</p>
+      {local}
+      {_command("agent-cmd", view["agent_command"])}
+      <p><a href="/projects/{e(project['pk'])}/agent">Download discover.py</a></p>
+      {waiting}
+      {_role(view, open_details=False)}
+    </section>"""
+
+
+def _plan(view: dict) -> str:
+    project = view["project"]
+    plan = view["plan"]
+    rows = "".join(
+        f"<tr><td>{e(server['hostname'])}</td><td>{e(server['instance_type'])}</td>"
+        f"<td>{e(server['disk_gb'])} GB</td><td>{e(', '.join(str(port) for port in server['ports']))}</td></tr>"
+        for server in plan["servers"]
+    )
+    admin = ""
+    if plan.get("admin_ports"):
+        admin = (
+            "<p class='help'>Remote login ports stay closed on the new firewall: "
+            f"{e(', '.join(str(port) for port in plan['admin_ports']))}.</p>"
+        )
+    connected = bool((project.get("role_arn") or "").strip())
+    if connected:
+        action = f"""
+        <p class="help">Connected as <code>{e(project['role_arn'])}</code></p>
+        <form method="post" action="/projects/{e(project['pk'])}/approve">
+          <div class="actions">
+            <button class="primary" type="submit">Create this network</button>
+          </div>
+        </form>"""
+    else:
+        action = _role(view, open_details=True) + """
+        <p class="help">Save the role above, then create the network. Nothing is created until you do.</p>"""
+    rebuild = f"""
+    <form method="post" action="/projects/{e(project['pk'])}/plan">
+      <button class="quiet" type="submit">Rebuild the plan</button>
+    </form>"""
+    return f"""
+    <section class="stage">
+      <p class="kicker">The plan</p>
+      <h2>{e(plan['application'])}</h2>
+      <p class="quote">{e(plan['reasoning'])}</p>
+      <p class="help">{e(view['day_note'])} {e(plan['sizing_note'])} Network {e(plan['network']['cidr'])}, subnet {e(plan['network']['subnet'])}.</p>
+      {admin}
+      <div class="table-wrap">
+      <table>
+        <thead><tr><th>Server</th><th>Becomes</th><th>Disk</th><th>Open to the internet</th></tr></thead>
+        <tbody>{rows}</tbody>
+      </table>
+      </div>
+      {_move_groups(plan)}
+      {_spend(plan)}
+      {_blockers(plan)}
+      <div class="actions">{rebuild}</div>
+      {action}
+    </section>"""
+
+
+def _copy(view: dict) -> str:
+    project = view["project"]
+    network = view.get("network") or {}
+    made = ""
+    if network:
+        made = (
+            f"<p class='help'>Network created. VPC {e(network.get('vpc_id'))}, "
+            f"subnet {e(network.get('subnet_id'))}.</p>"
+        )
+    rows = _server_rows(view["servers"], show_copy=True)
+    return f"""
+    <section class="stage">
+      <p class="kicker">Step 3</p>
+      <h2>The disks are copying</h2>
+      <p class="help">Install Amazon's replication agent with the command for that server's operating system. The live servers stay in production while the copy runs. Come back and launch a test when a server shows as ready.</p>
+      {made}
+      {_replication_commands(view.get("replication_commands") or [])}
+      <table>
+        <thead><tr><th>Server</th><th>Machine</th><th>Disk</th><th>Copy</th></tr></thead>
+        <tbody>{rows}</tbody>
+      </table>
+      <div class="actions">
+        {_button(project['pk'], "refresh", "Refresh status", "quiet")}
+        {_button(project['pk'], "test", "Launch a test", "primary")}
+      </div>
+    </section>"""
+
+
+def _test(view: dict) -> str:
+    project = view["project"]
+    return f"""
+    <section class="stage">
+      <p class="kicker">Step 4</p>
+      <h2>Look at the test copies</h2>
+      <p class="help">These machines are not serving your users. Sign in, open the application, and check that the data looks right. The original servers are still live.</p>
+      <div class="actions">
+        {_button(project['pk'], "refresh", "Refresh status", "quiet")}
+        {_button(project['pk'], "accept", "The test passed", "primary")}
+      </div>
+    </section>"""
+
+
+def _switch(view: dict) -> str:
+    project = view["project"]
+    return f"""
+    <section class="stage">
+      <div class="switch">
+        <p class="kicker">Step 5</p>
+        <h2>Switch them to AWS</h2>
+        <p class="help">This launches the production copies. After they are up, point DNS at them and then stop the old servers. The switch does not happen until you confirm it.</p>
+        <form method="post" action="/projects/{e(project['pk'])}/cutover">
+          <label class="check"><input type="checkbox" name="confirm" value="yes"> I have agreed to switch.</label>
+          <button class="serious" type="submit">Switch to AWS</button>
+        </form>
+      </div>
+    </section>"""
+
+
+def _done(view: dict) -> str:
+    network = view.get("network") or {}
+    where = ""
+    if network.get("vpc_id"):
+        where = f"<p class='help'>The new machines are in VPC {e(network.get('vpc_id'))}.</p>"
+    return f"""
+    <section class="stage">
+      <p class="kicker">Finished launching</p>
+      <h2>Point DNS at the new servers</h2>
+      <p>The production copies are launching in the client's account. When they answer, move the DNS names, watch the application, and then stop the old servers.</p>
+      {where}
+    </section>"""
+
+
+def _inventory_rows(servers: list[dict]) -> str:
+    rows = []
+    for server in servers:
+        ram = max(1, round(int(server["ram_mb"]) / 1024))
+        os_line = server.get("os_name") or "Operating system not reported"
+        kernel = " · ".join(
+            part
+            for part in (server.get("kernel") or server.get("os_version") or "", server.get("arch") or "")
+            if part
+        )
+        boot = server.get("boot_mode") or "Boot mode not reported"
+        if server.get("disk_used_gb") or server.get("root_free_gb") or server.get("readiness_warnings"):
+            free = f"{float(server.get('root_free_gb') or 0):.1f} GB free on root"
+        else:
+            free = "Free space not reported"
+        profile = (
+            f"{e(os_line)}<br><span class='muted'>{e(kernel or 'Kernel not reported')} · {e(boot)}</span>"
+            f"<br>{e(server['cpu'])} CPU · {ram} GB · {e(server['disk_gb'])} GB disk · {e(free)}"
+        )
+        services = server.get("services") or []
+        badges = (
+            "".join(f"<span class='badge'>{e(name)}</span>" for name in services)
+            if services
+            else "<span class='muted'>None seen</span>"
+        )
+        warnings = server.get("readiness_warnings") or []
+        if warnings:
+            items = "".join(f"<li>{e(warning)}</li>" for warning in warnings)
+            status = f"<span class='pill warn'>Check</span><ul class='warn-list'>{items}</ul>"
+        else:
+            status = "<span class='pill ok'>Ready</span>"
+        rows.append(f"<tr><td>{e(server['hostname'])}</td><td>{profile}</td><td>{badges}</td><td>{status}</td></tr>")
+    return "".join(rows)
+
+
+def _move_groups(plan: dict) -> str:
+    blocks = []
+    for group in plan.get("move_groups") or []:
+        members = ", ".join(group.get("servers") or [])
+        links = group.get("links") or []
+        items = (
+            "".join(f"<li>{e(link)}</li>" for link in links)
+            if links
+            else "<li class='muted'>No dependency inside this group.</li>"
+        )
+        blocks.append(
+            f"<article class='group'><h3>{e(group.get('name') or 'Move group')}</h3>"
+            f"<p>{e(members)}</p><ul>{items}</ul></article>"
+        )
+    if not blocks:
+        blocks.append("<p class='muted'>No move groups yet.</p>")
+    return f"<h3>Move groups and dependencies</h3>{''.join(blocks)}"
+
+
+def _money(value) -> str:
+    try:
+        return f"${float(value):,.2f}"
+    except (TypeError, ValueError):
+        return "$0.00"
+
+
+def _spend(plan: dict) -> str:
+    estimate = plan.get("cost_estimate") or {}
+    rows = "".join(
+        "<tr>"
+        f"<td>{e(row.get('hostname'))}</td>"
+        f"<td>{e(row.get('instance_type'))}</td>"
+        f"<td>{_money(row.get('monthly_compute_usd'))}</td>"
+        f"<td>{_money(row.get('monthly_storage_usd'))}</td>"
+        f"<td>{_money(row.get('monthly_total_usd'))}</td>"
+        "</tr>"
+        for row in estimate.get("servers") or []
+    )
+    return f"""
+    <h3>Estimated monthly AWS spend</h3>
+    <div class="spend">
+      <p class="total">{_money(estimate.get('total_monthly_usd'))} a month</p>
+      <p class="help">{e(estimate.get('note') or '')}</p>
+      <div class="table-wrap">
+      <table>
+        <thead><tr><th>Server</th><th>Type</th><th>Compute</th><th>Storage</th><th>Monthly</th></tr></thead>
+        <tbody>{rows}</tbody>
+      </table>
+      </div>
+    </div>"""
+
+
+def _blockers(plan: dict) -> str:
+    blockers = plan.get("blockers") or []
+    if not blockers:
+        return "<p class='pill ok'>No replication blockers in the latest check-in.</p>"
+    items = []
+    for blocker in blockers:
+        warnings = "".join(f"<li>{e(warning)}</li>" for warning in blocker.get("warnings") or [])
+        items.append(f"<p><strong>{e(blocker.get('hostname'))}</strong></p><ul class='warn-list'>{warnings}</ul>")
+    return "<h3>Replication readiness</h3><div class='blocker'>" + "".join(items) + "</div>"
+
+
+def _server_rows(servers: list[dict], show_copy: bool) -> str:
+    if not servers:
+        return '<tr><td colspan="4">No server yet.</td></tr>'
+    rows = []
+    for server in servers:
+        last = (
+            e(server.get("replication_state") or "Waiting for the replication agent")
+            if show_copy
+            else e(", ".join(str(port) for port in server["ports"]) or "none")
+        )
+        ram = max(1, round(int(server["ram_mb"]) / 1024))
+        rows.append(
+            f"<tr><td>{e(server['hostname'])}</td><td>{e(server['cpu'])} CPU · {ram} GB</td>"
+            f"<td>{e(server['disk_gb'])} GB</td><td>{last}</td></tr>"
+        )
+    return "".join(rows)
+
+
+def _role(view: dict, open_details: bool) -> str:
+    project = view["project"]
+    opened = " open" if open_details else ""
+    saved = ""
+    if project.get("role_arn"):
+        saved = f"<p class='help'>Saved role: {e(project['role_arn'])}</p>"
+    return f"""
+    <details{opened}>
+      <summary>Connect their AWS account</summary>
+      <p class="help">Send them the access template. They deploy it in their own AWS account. Paste the RoleArn output from that stack below. The role is <strong>Migrate-{e(project['pk'])}</strong>.</p>
+      <p><a href="/projects/{e(project['pk'])}/access">Download the access template</a></p>
+      {saved}
+      <form method="post" action="/projects/{e(project['pk'])}/role">
+        <label for="role_arn">Role ARN</label>
+        <input id="role_arn" name="role_arn" type="text" value="{e(project.get('role_arn') or '')}" placeholder="arn:aws:iam::{e(project['account_id'])}:role/Migrate-{e(project['pk'])}">
+        <div class="actions"><button class="quiet" type="submit">Save role</button></div>
+      </form>
+      <details>
+        <summary>Show the policies their admin needs</summary>
+        <p class="help">Trust policy</p>
+        <pre>{e(view['trust'])}</pre>
+        <p class="help">Permissions</p>
+        <pre>{e(view['permissions'])}</pre>
+      </details>
+    </details>"""
+
+
+def _replication_commands(commands: list[dict]) -> str:
+    blocks = []
+    box = 0
+    for item in commands:
+        label = f'<p class="help">{e(item.get("label") or "")}</p>'
+        command = item.get("command") or ""
+        if not command:
+            blocks.append(label)
+            continue
+        blocks.append(label + _command(f"repl-cmd-{box}", command))
+        box += 1
+    return "".join(blocks)
+
+
+def _command(element_id: str, command: str) -> str:
+    return f"""
+    <div class="command">
+      <pre id="{e(element_id)}">{e(command)}</pre>
+      <button class="quiet" type="button" data-copy="{e(element_id)}">Copy</button>
+    </div>"""
+
+
+def _button(project_id: str, action: str, label: str, kind: str) -> str:
+    return (
+        f'<form class="inline" method="post" action="/projects/{e(project_id)}/{e(action)}">'
+        f'<button class="{e(kind)}" type="submit">{e(label)}</button></form>'
+    )
+
+
+def policies(account_id: str, project_id: str) -> tuple[str, str]:
+    trust = {
+        "Version": "2012-10-17",
+        "Statement": [
+            {
+                "Effect": "Allow",
+                "Principal": {"AWS": f"arn:aws:iam::{account_id}:root"},
+                "Action": "sts:AssumeRole",
+                "Condition": {"StringEquals": {"sts:ExternalId": project_id}},
+            }
+        ],
+    }
+    permissions = {
+        "Version": "2012-10-17",
+        "Statement": [
+            {"Effect": "Allow", "Action": list(actions), "Resource": "*"}
+            for actions in ACCESS_ACTIONS
+        ],
+    }
+    return json.dumps(trust, indent=2), json.dumps(permissions, indent=2)
+
+
+ACCESS_ACTIONS = (
+    ("ec2:*", "mgn:*"),
+    (
+        "iam:AddRoleToInstanceProfile",
+        "iam:AttachRolePolicy",
+        "iam:CreateInstanceProfile",
+        "iam:CreateRole",
+        "iam:CreateServiceLinkedRole",
+        "iam:GetInstanceProfile",
+        "iam:GetRole",
+        "iam:PassRole",
+        "iam:TagInstanceProfile",
+        "iam:TagRole",
+    ),
+)
+
+
+def access_template(tool_account_id: str, project_id: str) -> str:
+    if tool_account_id == "123456789012":
+        raise ValueError(
+            "123456789012 is the local simulator, not a real AWS account. "
+            "Set TOOL_ACCOUNT_ID to the account that will host the tool."
+        )
+    if not tool_account_id.isdigit() or len(tool_account_id) != 12:
+        raise ValueError("The tool account id must be 12 digits.")
+    if len(project_id) != 12 or any(char not in "0123456789abcdef" for char in project_id):
+        raise ValueError("The project id is not valid.")
+    action_lines = "\n".join(f"                  - {action}" for group in ACCESS_ACTIONS for action in group)
+    return f"""AWSTemplateFormatVersion: "2010-09-09"
+Description: Grants the migration tool access to create the landing zone in this account.
+
+Parameters:
+  ToolAccountId:
+    Type: String
+    Default: "{tool_account_id}"
+    AllowedPattern: "^[0-9]{{12}}$"
+    Description: AWS account that hosts the migration tool.
+  ExternalId:
+    Type: String
+    Default: "{project_id}"
+    AllowedPattern: "^[a-f0-9]{{12}}$"
+    Description: Project id from the migration console. Do not change this.
+
+Resources:
+  MigrateAccessRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "Migrate-${{ExternalId}}"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !Sub "arn:aws:iam::${{ToolAccountId}}:root"
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                sts:ExternalId: !Ref ExternalId
+      Policies:
+        - PolicyName: MigrateAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+{action_lines}
+                Resource: "*"
+
+Outputs:
+  RoleArn:
+    Description: Paste this value into the migration console.
+    Value: !GetAtt MigrateAccessRole.Arn
+"""
+
+
+def stylesheet() -> str:
+    return CSS.read_text(encoding="utf-8")
