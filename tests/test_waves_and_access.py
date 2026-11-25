@@ -24,10 +24,14 @@ from botocore.exceptions import ClientError  # noqa: E402
 from app import aws_ops, store  # noqa: E402
 from app.aws_ops import AwsOpError  # noqa: E402
 from app.pages import access_template, policies  # noqa: E402
-from app.planner import build_waves, cross_wave_links, move_server  # noqa: E402
+from app.planner import build_plan, build_waves, cross_wave_links, move_server  # noqa: E402
 from app.service import dispatch  # noqa: E402
 
 PROJECT_ID = "abcdef012345"
+CHECK_ALL = (
+    b"static_ip=yes&domain=yes&licences=yes&certificates=yes"
+    b"&connections=yes&network=yes&backups=yes&window=yes"
+)
 
 
 def _statements(text):
@@ -283,6 +287,7 @@ class WaveFlowTests(unittest.TestCase):
             self.assertEqual(status, 200, body)
         self._post(f"/projects/{project_id}/plan")
         self._post(f"/projects/{project_id}/role", b"role_arn=arn%3Aaws%3Aiam%3A%3A210987654321%3Arole%2FMigrate-x")
+        self._post(f"/projects/{project_id}/checklist", CHECK_ALL)
         self._post(f"/projects/{project_id}/approve")
         return project_id
 
@@ -454,3 +459,96 @@ class RegionTests(unittest.TestCase):
             status, _h, body = dispatch("POST", "/projects", auth,
                 b"company=A&name=B&region=mars-1&account_id=123456789012", "http")
             self.assertEqual(status, 400)
+
+
+class LiftAndShiftTests(unittest.TestCase):
+    def test_external_connections_exclude_migrated_servers(self):
+        from app.planner import external_connections
+
+        servers = [
+            {"hostname": "app-01", "local_ips": ["10.0.0.5"], "connections": [
+                {"remote_ip": "10.0.0.8", "remote_port": 5432},
+                {"remote_ip": "10.20.1.10", "remote_port": 389},
+                {"remote_ip": "127.0.0.1", "remote_port": 80},
+            ]},
+            {"hostname": "db-01", "local_ips": ["10.0.0.8"], "connections": []},
+        ]
+        found = external_connections(servers)
+        self.assertEqual(found, [{"source": "app-01", "remote_ip": "10.20.1.10", "port": 389}])
+
+    def test_approve_refuses_until_checklist_is_complete(self):
+        from unittest.mock import patch
+        from app.service import dispatch as _d
+
+        with mock_aws():
+            boto3.client("dynamodb", region_name="ap-south-1").create_table(
+                TableName="migrate",
+                AttributeDefinitions=[{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "sk", "AttributeType": "S"}],
+                KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "sk", "KeyType": "RANGE"}],
+                BillingMode="PAY_PER_REQUEST",
+            )
+            cookie = _d("POST", "/login", {}, b"password=dev", "http")[1]["set-cookie"].split(";")[0]
+            auth = {"cookie": cookie, "host": "127.0.0.1:8000"}
+            _s, headers, _b = _d("POST", "/projects", auth, b"company=A&name=B&region=ap-south-1&account_id=123456789012", "http")
+            pid = headers["location"].rsplit("/", 1)[-1]
+            store.set_stage(pid, "plan_ready")
+            store.save_plan(pid, json.dumps(build_plan("A", "ap-south-1", [{"hostname": "app-01", "cpu": 2, "ram_mb": 4096, "disk_gb": 40, "ports": [443]}], 0)))
+            store.save_role(pid, "arn:aws:iam::210987654321:role/Migrate-x")
+            with patch("app.aws_ops.ensure_network") as network:
+                _d("POST", f"/projects/{pid}/checklist", auth, b"static_ip=yes", "http")
+                _d("POST", f"/projects/{pid}/approve", auth, b"", "http")
+                network.assert_not_called()
+                project = store.get_project(pid)
+                self.assertIn("still open", project["last_error"])
+
+    def test_existing_vpc_setup_is_validated(self):
+        with mock_aws():
+            boto3.client("dynamodb", region_name="ap-south-1").create_table(
+                TableName="migrate",
+                AttributeDefinitions=[{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "sk", "AttributeType": "S"}],
+                KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "sk", "KeyType": "RANGE"}],
+                BillingMode="PAY_PER_REQUEST",
+            )
+            cookie = dispatch("POST", "/login", {}, b"password=dev", "http")[1]["set-cookie"].split(";")[0]
+            auth = {"cookie": cookie, "host": "127.0.0.1:8000"}
+            _s, headers, _b = dispatch("POST", "/projects", auth, b"company=A&name=B&region=ap-south-1&account_id=123456789012", "http")
+            pid = headers["location"].rsplit("/", 1)[-1]
+            dispatch("POST", f"/projects/{pid}/setup", auth, b"network_mode=existing&vpc_id=nope&subnet_id=subnet-0123abcd&onprem_cidr=10.20.0.0%2F16", "http")
+            self.assertIn("VPC ID looks wrong", store.get_project(pid)["last_error"])
+            dispatch("POST", f"/projects/{pid}/setup", auth, b"network_mode=existing&vpc_id=vpc-0123abcd&subnet_id=subnet-0123abcd&onprem_cidr=not-a-cidr", "http")
+            self.assertIn("CIDR", store.get_project(pid)["last_error"])
+            dispatch("POST", f"/projects/{pid}/setup", auth, b"network_mode=existing&vpc_id=vpc-0123abcd&subnet_id=subnet-0123abcd&onprem_cidr=10.20.0.0%2F16", "http")
+            setup = json.loads(store.get_project(pid)["setup_json"])
+            self.assertEqual((setup["network_mode"], setup["vpc_id"], setup["onprem_cidr"]), ("existing", "vpc-0123abcd", "10.20.0.0/16"))
+
+    def test_existing_vpc_network_uses_only_the_client_subnet(self):
+        with mock_aws():
+            ec2 = boto3.client("ec2", region_name="ap-south-1")
+            vpc = ec2.create_vpc(CidrBlock="10.50.0.0/16")["Vpc"]["VpcId"]
+            subnet = ec2.create_subnet(VpcId=vpc, CidrBlock="10.50.1.0/24")["Subnet"]["SubnetId"]
+            boto3.client("iam", region_name="ap-south-1").create_role(RoleName="Migrate-x", AssumeRolePolicyDocument="{}")
+            arn = boto3.client("iam", region_name="ap-south-1").get_role(RoleName="Migrate-x")["Role"]["Arn"]
+            project = {"pk": PROJECT_ID, "name": "Shop", "region": "ap-south-1", "role_arn": arn}
+            plan = {"app_ports": [443]}
+            setup = {"network_mode": "existing", "vpc_id": vpc, "subnet_id": subnet, "onprem_cidr": "10.20.0.0/16"}
+            network = aws_ops.ensure_network(project, plan, setup)
+            self.assertEqual(network["mode"], "existing")
+            self.assertEqual(network["vpc_id"], vpc)
+            self.assertEqual(len(ec2.describe_internet_gateways(Filters=[{"Name": "attachment.vpc-id", "Values": [vpc]}])["InternetGateways"]), 0)
+            sg = ec2.describe_security_groups(GroupIds=[network["security_group_id"]])["SecurityGroups"][0]
+            self.assertEqual(sg["IpPermissions"][0]["IpRanges"][0]["CidrIp"], "10.20.0.0/16")
+            again = aws_ops.ensure_network(project, plan, setup)
+            self.assertEqual(again["security_group_id"], network["security_group_id"])
+
+    def test_private_replication_uses_private_routing(self):
+        from unittest.mock import MagicMock, patch
+
+        session = MagicMock()
+        mgn = session.client.return_value
+        mgn.describe_replication_configuration_templates.return_value = {"items": []}
+        with patch("app.aws_ops._session", return_value=session), patch("app.aws_ops._ensure_mgn_roles"), patch("app.aws_ops._ensure_launch_template"):
+            aws_ops.prepare_replication({"pk": PROJECT_ID, "account_id": "210987654321"},
+                                        {"mode": "existing", "subnet_id": "subnet-1", "security_group_id": "sg-1"})
+        kwargs = mgn.create_replication_configuration_template.call_args.kwargs
+        self.assertEqual(kwargs["dataPlaneRouting"], "PRIVATE_IP")
+        self.assertFalse(kwargs["createPublicIP"])

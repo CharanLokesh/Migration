@@ -171,6 +171,44 @@ def _costs(region: str, planned: list[dict]) -> dict:
     }
 
 
+# Items the operator confirms before the network is created. Each one is a lift-and-shift risk the tool cannot check itself.
+CHECKLIST = (
+    ("static_ip", "Servers that use fixed IP addresses have their new AWS addresses planned."),
+    ("domain", "Domain membership, Active Directory and service accounts used by these servers are reviewed."),
+    ("licences", "Software and OS licences that depend on hardware or IP address are confirmed for AWS."),
+    ("certificates", "TLS certificates and hostnames are ready for the new addresses."),
+    ("connections", "Every external connection listed in the plan is reviewed: it stays reachable from AWS, or it moves too."),
+    ("network", "The AWS network can reach AWS MGN and the on-premises network (VPN, Direct Connect, or VPC endpoints)."),
+    ("backups", "Source servers are backed up and a restore has been tested."),
+    ("window", "The client has agreed a change window and a named rollback owner."),
+)
+
+
+def external_connections(servers: list[dict]) -> list[dict]:
+    """Connections to addresses that are not servers in this migration.
+
+    This can include internet services as well as on-premises systems, so each one is for a person to judge.
+    """
+    owned = {str(ip) for server in servers for ip in server.get("local_ips") or []}
+    seen = set()
+    found = []
+    for server in servers:
+        source = server["hostname"].lower()
+        for link in server.get("connections") or []:
+            remote = str(link.get("remote_ip") or "")
+            if not remote or remote in owned or remote in {"127.0.0.1", "::1"}:
+                continue
+            try:
+                port = int(link.get("remote_port"))
+            except (TypeError, ValueError):
+                continue
+            key = (source, remote, port)
+            if key not in seen:
+                seen.add(key)
+                found.append({"source": source, "remote_ip": remote, "port": port})
+    return sorted(found, key=lambda item: (item["source"], item["remote_ip"], item["port"]))
+
+
 def build_plan(company: str, region: str, servers: list[dict], discovery_days: float) -> dict:
     if not servers:
         raise ValueError("At least one server has to check in before a plan can be built.")
@@ -232,6 +270,7 @@ def build_plan(company: str, region: str, servers: list[dict], discovery_days: f
             for name in sorted(_REGION_FACTOR)
         ],
         "blockers": blockers,
+        "external_dependencies": external_connections(servers),
     }
 
 

@@ -11,7 +11,7 @@ import json
 import textwrap
 from pathlib import Path
 
-from app.planner import MGN_REGIONS
+from app.planner import CHECKLIST, MGN_REGIONS
 
 CSS = Path(__file__).parent / "static" / "app.css"
 
@@ -331,9 +331,70 @@ def _plan(view: dict) -> str:
       {_spend(plan)}
       {_region_costs(plan)}
       {_blockers(plan)}
+      {_external(plan)}
       <div class="actions">{rebuild}</div>
+      {_network_setup(view)}
+      {_checklist(view)}
       {action}
     </section>"""
+
+
+def _external(plan: dict) -> str:
+    links = plan.get("external_dependencies") or []
+    if not links:
+        return ""
+    rows = "".join(
+        f"<tr><td>{e(item['source'])}</td><td>{e(item['remote_ip'])}:{e(item['port'])}</td></tr>"
+        for item in links
+    )
+    return f"""
+      <section class="advice">
+        <p class="kicker">Connections outside this migration</p>
+        <p class="help">These servers connect to addresses that are not part of this plan. Some may be internet services, some may be on-premises systems. Each one must stay reachable from AWS, or move in the plan.</p>
+        <div class="table-wrap"><table>
+          <thead><tr><th>From</th><th>To</th></tr></thead>
+          <tbody>{rows}</tbody>
+        </table></div>
+      </section>"""
+
+
+def _network_setup(view: dict) -> str:
+    project = view["project"]
+    setup = view.get("setup") or {}
+    existing = setup.get("network_mode") == "existing"
+    return f"""
+      <h3>Network</h3>
+      <form method="post" action="/projects/{e(project['pk'])}/setup">
+        <label class="check"><input type="radio" name="network_mode" value="new"{'' if existing else ' checked'}> Create a new VPC with public addresses (the default).</label>
+        <label class="check"><input type="radio" name="network_mode" value="existing"{' checked' if existing else ''}> Use the client's existing VPC and subnet, with private addresses only.</label>
+        <div class="grid-2">
+          <div><label for="vpc_id">VPC ID</label>
+            <input id="vpc_id" name="vpc_id" type="text" placeholder="vpc-0123456789abcdef0" value="{e(setup.get('vpc_id') or '')}"></div>
+          <div><label for="subnet_id">Subnet ID</label>
+            <input id="subnet_id" name="subnet_id" type="text" placeholder="subnet-0123456789abcdef0" value="{e(setup.get('subnet_id') or '')}"></div>
+          <div><label for="onprem_cidr">On-premises network</label>
+            <input id="onprem_cidr" name="onprem_cidr" type="text" placeholder="10.20.0.0/16" value="{e(setup.get('onprem_cidr') or '')}"></div>
+        </div>
+        <p class="help">With an existing VPC, the application ports open only to the on-premises network. Replication uses private addresses, so the VPN or Direct Connect must be up before the copy starts.</p>
+        <div class="actions"><button class="quiet" type="submit">Save network option</button></div>
+      </form>"""
+
+
+def _checklist(view: dict) -> str:
+    project = view["project"]
+    checked = (view.get("setup") or {}).get("checklist") or {}
+    items = "".join(
+        f'<label class="check"><input type="checkbox" name="{e(key)}" value="yes"'
+        f'{" checked" if checked.get(key) else ""}> {e(text)}</label>'
+        for key, text in CHECKLIST
+    )
+    done = sum(1 for key, _text in CHECKLIST if checked.get(key))
+    return f"""
+      <h3>Before the network is created ({done} of {len(CHECKLIST)} confirmed)</h3>
+      <form method="post" action="/projects/{e(project['pk'])}/checklist">
+        {items}
+        <div class="actions"><button class="quiet" type="submit">Save checklist</button></div>
+      </form>"""
 
 
 def _region_costs(plan: dict) -> str:
