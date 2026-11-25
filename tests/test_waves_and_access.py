@@ -24,7 +24,7 @@ from botocore.exceptions import ClientError  # noqa: E402
 from app import aws_ops, store  # noqa: E402
 from app.aws_ops import AwsOpError  # noqa: E402
 from app.pages import access_template, policies  # noqa: E402
-from app.planner import build_waves  # noqa: E402
+from app.planner import build_waves, cross_wave_links, move_server  # noqa: E402
 from app.service import dispatch  # noqa: E402
 
 PROJECT_ID = "abcdef012345"
@@ -84,6 +84,41 @@ class BuildWavesTests(unittest.TestCase):
     def test_group_with_only_macs_gets_no_wave(self):
         waves = build_waves([{"name": "Move Group 1", "servers": ["mac-01"]}], {"web-01"})
         self.assertEqual(waves, [])
+
+
+class MoveAndLinkTests(unittest.TestCase):
+    def _waves(self):
+        return [
+            {"id": "wave-1", "name": "Wave 1", "servers": ["db-01"]},
+            {"id": "wave-2", "name": "Wave 2", "servers": ["app-01", "web-01"]},
+        ]
+
+    def test_move_keeps_every_wave_non_empty(self):
+        waves = self._waves()
+        with self.assertRaises(ValueError):
+            move_server(waves, "db-01", "wave-2")
+        move_server(waves, "web-01", "wave-1")
+        self.assertEqual(waves[0]["servers"], ["db-01", "web-01"])
+        self.assertEqual(waves[1]["servers"], ["app-01"])
+
+    def test_move_rejects_unknown_server_or_wave(self):
+        with self.assertRaises(ValueError):
+            move_server(self._waves(), "nope-01", "wave-1")
+        with self.assertRaises(ValueError):
+            move_server(self._waves(), "web-01", "wave-9")
+
+    def test_cross_wave_links_flag_only_connections_between_waves(self):
+        dependencies = [
+            {"source": "app-01", "target": "db-01", "port": 5432},
+            {"source": "web-01", "target": "app-01", "port": 8080},
+        ]
+        links = cross_wave_links(self._waves(), dependencies)
+        self.assertEqual(
+            [(link["source"], link["target"]) for link in links],
+            [("app-01", "db-01")],
+        )
+        self.assertEqual(links[0]["source_wave"], "Wave 2")
+        self.assertEqual(links[0]["target_wave"], "Wave 1")
 
 
 class ReplicationGateTests(unittest.TestCase):
@@ -186,6 +221,9 @@ class WaveFlowTests(unittest.TestCase):
         self.mgn.start_test.return_value = {"job": {"jobID": "t-1"}}
         self.mgn.start_cutover.return_value = {"job": {"jobID": "c-1"}}
         self.sources = {}
+        self.tested = set()
+        self.mgn.describe_jobs.return_value = {"items": [{"status": "COMPLETED"}]}
+        self.mgn.mark_as_archived.return_value = {}
         self.patches = [
             patch("app.aws_ops.ensure_network", return_value={"vpc_id": "vpc-1", "subnet_id": "subnet-1", "security_group_id": "sg-1"}),
             patch("app.aws_ops.prepare_replication"),
@@ -212,7 +250,10 @@ class WaveFlowTests(unittest.TestCase):
                 "sourceServerID": f"s-{host}",
                 "sourceProperties": {"identificationHints": {"hostname": host}},
                 "dataReplicationInfo": {"dataReplicationState": state},
-                "lifeCycle": {"state": "READY_FOR_TEST"},
+                "lifeCycle": {
+                    "state": "TESTING" if host in self.tested else "READY_FOR_TEST",
+                    "lastTest": {"initiated": {"apiCallDateTime": "2026-11-25T10:00:00Z"}} if host in self.tested else {},
+                },
             }
             for host, state in self.sources.items()
         ]
@@ -294,11 +335,73 @@ class WaveFlowTests(unittest.TestCase):
         self.assertEqual(store.get_project(self.project_id)["stage"], "replicating")
         self.assertIn("Recorded as rolled back", self._page())
 
+    def test_waves_cannot_be_moved_once_a_test_has_started(self):
+        self.sources = {"db-01": "CONTINUOUS", "web-01": "CONTINUOUS"}
+        self._post(f"/projects/{self.project_id}/waves/wave-1/test")
+        self._post(f"/projects/{self.project_id}/waves/move", b"server=web-01&to=wave-1")
+        self.assertIn("Waves cannot change once a test or switch has started.", self._page())
+        self.assertEqual(self._wave("db-01")["servers"], ["db-01"])
+
+    def test_a_wave_keeps_its_last_server(self):
+        self._post(f"/projects/{self.project_id}/waves/move", b"server=db-01&to=wave-2")
+        self.assertIn("needs at least one server", self._page())
+        self.assertEqual(self._wave("db-01")["servers"], ["db-01"])
+
+    def test_test_check_reports_mgn_state_and_job(self):
+        self.sources = {"db-01": "CONTINUOUS", "web-01": "CONTINUOUS"}
+        self.tested = {"db-01"}
+        self._post(f"/projects/{self.project_id}/waves/wave-1/test")
+        self._post(f"/projects/{self.project_id}/waves/wave-1/check")
+        check = self._wave("db-01")["test_check"]
+        self.assertEqual(check["jobs"], [{"job_id": "t-1", "status": "COMPLETED"}])
+        self.assertEqual(check["servers"][0]["state"], "TESTING")
+        self.assertTrue(check["servers"][0]["tested"])
+        page = self._page()
+        self.assertIn("MGN state TESTING, test started", page)
+        self.assertIn("This is what MGN reports, not whether the application works.", page)
+        self.assertEqual(self._wave("db-01")["stage"], "testing")
+
+    def test_check_needs_a_running_test(self):
+        self._post(f"/projects/{self.project_id}/waves/wave-1/check")
+        self.assertIn("has no test running to check.", self._page())
+        self.assertNotIn("test_check", self._wave("db-01"))
+
+    def test_archive_only_after_finish_and_with_confirmation(self):
+        self.sources = {"db-01": "CONTINUOUS", "web-01": "CONTINUOUS"}
+        self._post(f"/projects/{self.project_id}/waves/wave-1/archive", b"confirm=yes")
+        self.mgn.mark_as_archived.assert_not_called()
+        self.assertIn("can be archived only after it is finished", self._page())
+
+        for step, body in (("test", b""), ("accept", b""), ("switch", b"confirm=yes"), ("finish", b"confirm=yes")):
+            self._post(f"/projects/{self.project_id}/waves/wave-1/{step}", body)
+        self._post(f"/projects/{self.project_id}/waves/wave-1/archive")
+        self.mgn.mark_as_archived.assert_not_called()
+        self.assertIn("Tick the confirmation box first.", self._page())
+
+        self._post(f"/projects/{self.project_id}/waves/wave-1/archive", b"confirm=yes")
+        self.mgn.mark_as_archived.assert_called_once_with(sourceServerID="s-db-01")
+        self.assertTrue(self._wave("db-01")["archived"])
+        self.assertIn("archived", self._page())
+
     def test_unknown_wave_or_step_is_not_found(self):
         status, _h, _b = dispatch("POST", f"/projects/{self.project_id}/waves/wave-9/test", self._auth(), b"", "http")
         self.assertEqual(status, 404)
         status, _h, _b = dispatch("POST", f"/projects/{self.project_id}/waves/wave-1/delete", self._auth(), b"", "http")
         self.assertEqual(status, 404)
+
+
+class PlanRegionCostTests(unittest.TestCase):
+    def test_plan_compares_every_supported_region(self):
+        from app.planner import build_plan
+
+        servers = [{"hostname": "app-01", "cpu": 2, "ram_mb": 4096, "disk_gb": 40, "ports": [443], "cpu_peak": 3}]
+        plan = build_plan("Northwind", "ap-south-1", servers, 0)
+        regions = {item["region"]: item["total_monthly_usd"] for item in plan["region_costs"]}
+        self.assertEqual(
+            sorted(regions),
+            ["ap-south-1", "ap-southeast-1", "eu-west-1", "us-east-1", "us-west-2"],
+        )
+        self.assertGreater(regions["ap-southeast-1"], regions["us-east-1"])
 
 
 if __name__ == "__main__":

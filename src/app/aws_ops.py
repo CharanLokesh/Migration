@@ -413,6 +413,8 @@ def _find_sources(project, hostnames) -> tuple[list[dict], list[str]]:
                 "source_id": source["sourceServerID"],
                 "replication_state": source.get("dataReplicationInfo", {}).get("dataReplicationState", ""),
                 "lifecycle_state": source.get("lifeCycle", {}).get("state", ""),
+                "tested": bool(source.get("lifeCycle", {}).get("lastTest", {}).get("initiated")),
+                "test_finalized": bool(source.get("lifeCycle", {}).get("lastTest", {}).get("finalized")),
             }
         )
     return matched, sorted(wanted - found)
@@ -506,8 +508,8 @@ def start_cutover(project, hostnames: list[str], wave_id: str) -> str:
     return job.get("job", {}).get("jobID", "")
 
 
-def finish_wave(project, hostnames: list[str]) -> int:
-    """End replication for these servers. After this, MGN cannot roll them back."""
+def _each_source(project, hostnames: list[str], call, verb: str) -> int:
+    """Run one MGN call per server in the wave. Stops at the first failure and says how far it got."""
     matched, missing = _find_sources(project, hostnames)
     if missing:
         raise _not_registered(missing)
@@ -515,12 +517,55 @@ def finish_wave(project, hostnames: list[str]) -> int:
     done = 0
     for item in matched:
         try:
-            mgn.finalize_cutover(sourceServerID=item["source_id"])
+            call(mgn, item["source_id"])
         except (ClientError, BotoCoreError) as exc:
             message = _client_error(exc)
             raise AwsOpError(
-                f"Finished {done} of {len(matched)} servers, then stopped at {item['hostname']}. {message} "
-                "Fix the cause and finish the wave again. Servers already finished stay finished."
+                f"{verb.capitalize()} {done} of {len(matched)} servers, then stopped at {item['hostname']}. {message} "
+                f"Fix the cause and try again. Servers already done stay done."
             ) from exc
         done += 1
     return done
+
+
+def finish_wave(project, hostnames: list[str]) -> int:
+    """End replication for these servers. After this, MGN cannot roll them back."""
+    return _each_source(
+        project,
+        hostnames,
+        lambda mgn, source_id: mgn.finalize_cutover(sourceServerID=source_id),
+        "finished",
+    )
+
+
+def archive_wave(project, hostnames: list[str]) -> int:
+    """Mark the source servers archived in MGN. Only after the wave is finished."""
+    return _each_source(
+        project,
+        hostnames,
+        lambda mgn, source_id: mgn.mark_as_archived(sourceServerID=source_id),
+        "archived",
+    )
+
+
+def test_status(project, hostnames: list[str], job_ids: list[str]) -> dict:
+    """What MGN reports about this wave's test. It does not judge the application; that is the sign-off."""
+    matched, missing = _find_sources(project, hostnames)
+    try:
+        mgn = _session(project).client("mgn")
+        jobs = []
+        for job_id in job_ids:
+            items = mgn.describe_jobs(filters={"jobIDs": [job_id]}).get("items", [])
+            jobs.append({"job_id": job_id, "status": items[0].get("status", "UNKNOWN") if items else "NOT_FOUND"})
+    except (ClientError, BotoCoreError) as exc:
+        raise _client_error(exc) from exc
+    servers = [
+        {
+            "hostname": item["hostname"],
+            "state": item["lifecycle_state"],
+            "tested": item["tested"],
+            "test_finalized": item["test_finalized"],
+        }
+        for item in matched
+    ]
+    return {"servers": servers, "missing": missing, "jobs": jobs}

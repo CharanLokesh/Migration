@@ -13,7 +13,7 @@ from pathlib import Path
 from app import aws_ops, gemini, store
 from app.aws_ops import AwsOpError
 from app.pages import access_template, home_page, login_page, policies, project_page, stylesheet
-from app.planner import MIN_DISCOVERY_DAYS, build_plan, build_waves
+from app.planner import MIN_DISCOVERY_DAYS, build_plan, build_waves, cross_wave_links, move_server
 
 AGENT_PATH = Path(__file__).resolve().parents[1] / "agent" / "discover.py"
 
@@ -48,6 +48,8 @@ def dispatch(method: str, path: str, headers: dict, body: bytes, scheme: str) ->
             return _download_access(project_id)
         if method == "GET" and not action:
             return _show(project_id, headers, scheme)
+        if method == "POST" and action == "waves" and len(parts) == 4 and parts[3] == "move":
+            return _move(project_id, body)
         if method == "POST" and action == "waves" and len(parts) == 5:
             return _wave(project_id, parts[3], parts[4], body)
         if method == "POST" and action:
@@ -122,6 +124,9 @@ def _show(project_id: str, headers: dict, scheme: str) -> tuple[int, dict, str]:
         "plan": plan,
         "network": network,
         "waves": json.loads(project.get("waves_json") or "[]"),
+        "cross_links": cross_wave_links(
+            json.loads(project.get("waves_json") or "[]"), plan["dependencies"] if plan else []
+        ),
         "account": account,
         "trust": trust,
         "permissions": permissions,
@@ -224,6 +229,64 @@ def _refresh(project, _body: bytes) -> None:
     store.add_event(project["pk"], f"Replication status refreshed for {len(matched)} servers.")
 
 
+def _move(project_id: str, body: bytes) -> tuple[int, dict, str]:
+    project = store.get_project(project_id)
+    if project is None:
+        return 404, {"content-type": "text/plain; charset=utf-8"}, "Migration not found"
+    where = f"/projects/{project_id}"
+    waves = json.loads(project.get("waves_json") or "[]")
+    if any(item["stage"] != "copying" for item in waves):
+        store.set_error(project_id, "Waves cannot change once a test or switch has started.")
+        return _redirect(where)
+    fields = _form(body)
+    try:
+        move_server(waves, fields.get("server", ""), fields.get("to", ""))
+    except ValueError as exc:
+        store.set_error(project_id, str(exc))
+        return _redirect(where)
+    store.save_waves(project_id, waves)
+    store.add_event(project_id, f"{fields.get('server')} moved to {fields.get('to')}.")
+    store.set_error(project_id, "")
+    return _redirect(where)
+
+
+def _check_wave(project: dict, waves: list[dict], wave: dict) -> tuple[int, dict, str]:
+    where = f"/projects/{project['pk']}"
+    if wave["stage"] != "testing":
+        store.set_error(project["pk"], f"{wave['name']} has no test running to check.")
+        return _redirect(where)
+    try:
+        result = aws_ops.test_status(project, wave["servers"], wave["job_ids"])
+    except AwsOpError as exc:
+        _breakage(project, f"{wave['name']} test check did not run. {exc}")
+        return _redirect(where)
+    wave["test_check"] = {"at": store.now(), **result}
+    store.save_waves(project["pk"], waves)
+    store.set_error(project["pk"], "")
+    return _redirect(where)
+
+
+def _archive_wave(project: dict, waves: list[dict], wave: dict, body: bytes) -> tuple[int, dict, str]:
+    where = f"/projects/{project['pk']}"
+    name = wave["name"]
+    if wave["stage"] != "verified" or wave.get("archived"):
+        store.set_error(project["pk"], f"{name} can be archived only after it is finished.")
+        return _redirect(where)
+    if _form(body).get("confirm") != "yes":
+        store.set_error(project["pk"], "Tick the confirmation box first.")
+        return _redirect(where)
+    try:
+        count = aws_ops.archive_wave(project, wave["servers"])
+    except AwsOpError as exc:
+        _breakage(project, f"{name} was not archived. {exc}")
+        return _redirect(where)
+    wave["archived"] = True
+    store.save_waves(project["pk"], waves)
+    store.add_event(project["pk"], f"{name} archived in MGN for {count} servers.")
+    store.set_error(project["pk"], "")
+    return _redirect(where)
+
+
 WAVE_STEPS = {
     "test": ("copying", "testing"),
     "accept": ("testing", "ready"),
@@ -239,10 +302,14 @@ def _wave(project_id: str, wave_id: str, step: str, body: bytes) -> tuple[int, d
         return 404, {"content-type": "text/plain; charset=utf-8"}, "Migration not found"
     waves = json.loads(project.get("waves_json") or "[]")
     wave = next((item for item in waves if item.get("id") == wave_id), None)
-    if wave is None or step not in WAVE_STEPS:
+    if wave is None or step not in set(WAVE_STEPS) | {"check", "archive"}:
         return 404, {"content-type": "text/plain; charset=utf-8"}, "Not found"
     where = f"/projects/{project_id}"
     name = wave["name"]
+    if step == "check":
+        return _check_wave(project, waves, wave)
+    if step == "archive":
+        return _archive_wave(project, waves, wave, body)
     before, after = WAVE_STEPS[step]
     if wave["stage"] != before:
         store.set_error(project_id, f"{name} is not ready for this step.")

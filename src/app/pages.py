@@ -291,10 +291,27 @@ def _plan(view: dict) -> str:
       </div>
       {_move_groups(plan)}
       {_spend(plan)}
+      {_region_costs(plan)}
       {_blockers(plan)}
       <div class="actions">{rebuild}</div>
       {action}
     </section>"""
+
+
+def _region_costs(plan: dict) -> str:
+    rows = "".join(
+        f"<tr><td>{e(REGION_NAMES.get(item['region'], item['region']))}</td>"
+        f"<td>{_money(item['total_monthly_usd'])}</td></tr>"
+        for item in plan.get("region_costs") or []
+    )
+    if not rows:
+        return ""
+    return f"""
+      <p class="help">Same servers in each region, per month, compute and storage.</p>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Region</th><th>Estimated monthly</th></tr></thead>
+        <tbody>{rows}</tbody>
+      </table></div>"""
 
 
 def _waves(view: dict) -> str:
@@ -307,6 +324,8 @@ def _waves(view: dict) -> str:
             f"subnet {e(view['network'].get('subnet_id'))}.</p>"
         )
     commands = _replication_commands(view.get("replication_commands") or [])
+    servers = {server["hostname"]: server for server in view["servers"]}
+    table_servers = _server_rows(view["servers"], show_copy=True)
     if not waves:
         return f"""
     <section class="stage">
@@ -317,13 +336,20 @@ def _waves(view: dict) -> str:
       {commands}
       <table>
         <thead><tr><th>Server</th><th>Machine</th><th>Disk</th><th>Copy</th></tr></thead>
-        <tbody>{_server_rows(view["servers"], show_copy=True)}</tbody>
+        <tbody>{table_servers}</tbody>
       </table>
       <div class="actions">{_button(project['pk'], "refresh", "Refresh status", "quiet")}</div>
     </section>"""
     done = sum(1 for wave in waves if wave["stage"] == "verified")
-    servers = {server["hostname"]: server for server in view["servers"]}
-    cards = "".join(_wave_card(project["pk"], wave, servers) for wave in waves)
+    movable = len(waves) > 1 and all(wave["stage"] == "copying" for wave in waves)
+    cross = "".join(
+        f"<li>{e(link['source'])} ({e(link['source_wave'])}) → {e(link['target'])} ({e(link['target_wave'])}) "
+        f"on port {e(link['port'])}. These servers talk to each other across waves. Check the application "
+        f"still works between the two moves.</li>"
+        for link in view.get("cross_links") or []
+    )
+    warning = f'<section class="advice"><p class="kicker">Connections across waves</p><ul>{cross}</ul></section>' if cross else ""
+    cards = "".join(_wave_card(project["pk"], wave, servers, waves if movable else None) for wave in waves)
     return f"""
     <section class="stage">
       <p class="kicker">Migrate</p>
@@ -331,29 +357,69 @@ def _waves(view: dict) -> str:
       <p class="help">Each wave moves one group of servers that depend on each other. Work through them in order. Each wave has its own test and its own switch, so one wave can go live while another is still copying.</p>
       {made}
       {commands}
+      {warning}
       <div class="actions">{_button(project['pk'], "refresh", "Refresh status", "quiet")}</div>
     </section>
     {cards}"""
 
 
-def _wave_card(project_id: str, wave: dict, servers: dict) -> str:
+def _wave_card(project_id: str, wave: dict, servers: dict, move_targets: list[dict] | None) -> str:
+    head = "<th>Move to</th>" if move_targets else ""
     rows = "".join(
-        f"<tr><td>{e(host)}</td><td>{e((servers.get(host) or {}).get('replication_state') or 'Waiting for replication')}</td></tr>"
+        f"<tr><td>{e(host)}</td><td>{e((servers.get(host) or {}).get('replication_state') or 'Waiting for replication')}</td>"
+        + (_move_form(project_id, host, wave, move_targets) if move_targets else "")
+        + "</tr>"
         for host in wave["servers"]
     )
     return f"""
     <section class="stage wave">
       <p class="kicker">{e(wave['name'])}</p>
-      <h2>{e(WAVE_LABEL.get(wave['stage'], wave['stage']))}</h2>
+      <h2>{e(WAVE_LABEL.get(wave['stage'], wave['stage']))}{' · archived' if wave.get('archived') else ''}</h2>
       <p class="help">{e(WAVE_RUNBOOK.get(wave['stage'], ''))}</p>
       <div class="table-wrap">
       <table>
-        <thead><tr><th>Server</th><th>Copy</th></tr></thead>
+        <thead><tr><th>Server</th><th>Copy</th>{head}</tr></thead>
         <tbody>{rows}</tbody>
       </table>
       </div>
+      {_test_check(wave)}
       {_wave_actions(project_id, wave)}
     </section>"""
+
+
+def _move_form(project_id: str, host: str, wave: dict, targets: list[dict]) -> str:
+    options = "".join(
+        f'<option value="{e(item["id"])}"{" selected" if item["id"] == wave["id"] else ""}>{e(item["name"])}</option>'
+        for item in targets
+    )
+    return (
+        f'<td><form class="inline" method="post" action="/projects/{e(project_id)}/waves/move">'
+        f'<input type="hidden" name="server" value="{e(host)}">'
+        f'<select name="to" aria-label="Move {e(host)} to">{options}</select>'
+        f'<button class="quiet" type="submit">Move</button></form></td>'
+    )
+
+
+def _test_check(wave: dict) -> str:
+    check = wave.get("test_check")
+    if not check:
+        return ""
+    lines = "".join(
+        f"<li>{e(item['hostname'])}: MGN state {e(item['state'] or 'unknown')}, "
+        f"test {'started' if item['tested'] else 'not started'}"
+        f"{', finalized' if item['test_finalized'] else ''}</li>"
+        for item in check.get("servers") or []
+    )
+    jobs = ", ".join(f"{e(job['job_id'])} {e(job['status'])}" for job in check.get("jobs") or []) or "none"
+    missing = (
+        f"<p class='alert bad'>Not registered in MGN: {e(', '.join(check['missing']))}</p>"
+        if check.get("missing") else ""
+    )
+    return f"""
+      <p class="kicker">What MGN reports · checked {e(check.get('at', ''))}</p>
+      <p class="help">Test jobs: {jobs}. This is what MGN reports, not whether the application works. The sign-off is yours.</p>
+      <ul>{lines}</ul>
+      {missing}"""
 
 
 def _wave_actions(project_id: str, wave: dict) -> str:
@@ -362,7 +428,10 @@ def _wave_actions(project_id: str, wave: dict) -> str:
     if stage == "copying":
         return _wave_form(project_id, wave_id, "test", "Launch a test", "primary")
     if stage == "testing":
-        return _wave_form(project_id, wave_id, "accept", "The test passed", "primary")
+        return (
+            _wave_form(project_id, wave_id, "check", "Check the test in MGN", "quiet")
+            + _wave_form(project_id, wave_id, "accept", "The test passed", "primary")
+        )
     if stage == "ready":
         return _wave_form(
             project_id,
@@ -383,6 +452,15 @@ def _wave_actions(project_id: str, wave: dict) -> str:
                 check="DNS has moved and the application is verified. Replication for these servers will end.",
             )
             + _wave_form(project_id, wave_id, "rollback", "Record a rollback", "quiet")
+        )
+    if stage == "verified" and not wave.get("archived"):
+        return _wave_form(
+            project_id,
+            wave_id,
+            "archive",
+            "Archive the source servers in MGN",
+            "quiet",
+            check="The old servers are no longer needed for this wave.",
         )
     return ""
 
@@ -588,6 +666,7 @@ EC2_ACTIONS = (
 
 # Every MGN call in aws_ops.py. A test checks that this list covers all of them.
 MGN_ACTIONS = (
+    "DescribeJobs",
     "DescribeLaunchConfigurationTemplates",
     "CreateLaunchConfigurationTemplate",
     "DescribeReplicationConfigurationTemplates",
@@ -597,6 +676,7 @@ MGN_ACTIONS = (
     "FinalizeCutover",
     "GetLaunchConfiguration",
     "InitializeService",
+    "MarkAsArchived",
     "StartCutover",
     "StartTest",
     "UpdateLaunchConfiguration",
