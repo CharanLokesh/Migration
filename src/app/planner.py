@@ -206,3 +206,27 @@ def build_plan(company: str, region: str, servers: list[dict], discovery_days: f
         "cost_estimate": _costs(region, planned),
         "blockers": blockers,
     }
+
+
+def build_waves(move_groups: list[dict], replicable: set[str]) -> list[dict]:
+    """One wave per move group, smallest first, so the first move has the least at stake.
+
+    Macs are left out because they cannot be copied. A group with no copyable servers gets no wave.
+    """
+    groups = []
+    for group in move_groups:
+        members = [host for host in group["servers"] if host in replicable]
+        if members:
+            groups.append({"name": group["name"], "servers": members})
+    groups.sort(key=lambda group: (len(group["servers"]), group["name"]))
+    return [
+        {
+            "id": f"wave-{index}",
+            "name": f"Wave {index}",
+            "groups": [group["name"]],
+            "servers": group["servers"],
+            "stage": "copying",
+            "job_ids": [],
+        }
+        for index, group in enumerate(groups, start=1)
+    ]

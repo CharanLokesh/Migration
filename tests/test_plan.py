@@ -268,7 +268,7 @@ class PlanTests(unittest.TestCase):
 
     def test_template_refuses_the_simulator_account(self):
         with self.assertRaises(ValueError):
-            access_template("123456789012", "237812ece87e")
+            access_template("123456789012", "237812ece87e", "ap-south-1")
 
     def test_missing_key_skips_troubleshooting(self):
         with patch.dict(os.environ, {}, clear=False):

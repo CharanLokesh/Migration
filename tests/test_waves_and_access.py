@@ -1,0 +1,305 @@
+import json
+import os
+import re
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+os.environ["AWS_ACCESS_KEY_ID"] = "testing"
+os.environ["AWS_SECRET_ACCESS_KEY"] = "testing"
+os.environ["AWS_DEFAULT_REGION"] = "ap-south-1"
+os.environ["TABLE_NAME"] = "migrate"
+os.environ["ADMIN_PASSWORD"] = "dev"
+os.environ["TOOL_ACCOUNT_ID"] = "210987654321"
+
+import boto3  # noqa: E402
+from moto import mock_aws  # noqa: E402
+
+from botocore.exceptions import ClientError  # noqa: E402
+
+from app import aws_ops, store  # noqa: E402
+from app.aws_ops import AwsOpError  # noqa: E402
+from app.pages import access_template, policies  # noqa: E402
+from app.planner import build_waves  # noqa: E402
+from app.service import dispatch  # noqa: E402
+
+PROJECT_ID = "abcdef012345"
+
+
+def _statements(text):
+    return json.loads(text)["Statement"]
+
+
+class AccessTemplateTests(unittest.TestCase):
+    def test_no_wildcard_service_grants(self):
+        template = access_template("210987654321", PROJECT_ID, "ap-south-1")
+        self.assertNotIn("ec2:*", template)
+        self.assertNotIn("mgn:*", template)
+
+    def test_ec2_and_mgn_are_limited_to_the_client_region(self):
+        template = access_template("210987654321", PROJECT_ID, "ap-south-1")
+        self.assertEqual(template.count("aws:RequestedRegion"), 2)
+        self.assertIn('"aws:RequestedRegion": "ap-south-1"', template)
+        with self.assertRaises(ValueError):
+            access_template("210987654321", PROJECT_ID, "mars-1")
+
+    def test_iam_is_limited_to_migration_roles_and_policies(self):
+        _trust, permissions = policies("210987654321", PROJECT_ID, "ap-south-1")
+        for statement in _statements(permissions):
+            if statement["Action"][0].startswith("iam:"):
+                self.assertNotEqual(statement["Resource"], "*", statement["Sid"])
+        self.assertNotIn("iam:*", permissions)
+        self.assertNotIn("AdministratorAccess", permissions)
+
+    def test_every_ec2_and_mgn_call_in_code_is_granted(self):
+        """If aws_ops calls an API the template does not grant, this fails before a client sees it."""
+        source = (ROOT / "src" / "app" / "aws_ops.py").read_text(encoding="utf-8")
+        calls = set(re.findall(r"\b(ec2|mgn|client)\.([a-z_]+)\(", source))
+        template = access_template("210987654321", PROJECT_ID, "ap-south-1")
+        granted = set(re.findall(r'"((?:ec2|mgn|iam):[A-Za-z]+)"', template))
+        expected = set()
+        for owner, method in calls:
+            service = "mgn" if owner in {"mgn", "client"} else "ec2"
+            expected.add(f"{service}:{''.join(part.capitalize() for part in method.split('_'))}")
+        for action in sorted(expected):
+            self.assertIn(action, granted, f"{action} is called in aws_ops.py but not granted")
+
+
+class BuildWavesTests(unittest.TestCase):
+    def test_smallest_group_first_and_macs_left_out(self):
+        groups = [
+            {"name": "Move Group 1", "servers": ["app-01", "db-01", "mac-01"]},
+            {"name": "Move Group 2", "servers": ["web-01"]},
+        ]
+        waves = build_waves(groups, {"app-01", "db-01", "web-01"})
+        self.assertEqual([wave["name"] for wave in waves], ["Wave 1", "Wave 2"])
+        self.assertEqual(waves[0]["servers"], ["web-01"])
+        self.assertEqual(waves[1]["servers"], ["app-01", "db-01"])
+        self.assertTrue(all(wave["stage"] == "copying" for wave in waves))
+
+    def test_group_with_only_macs_gets_no_wave(self):
+        waves = build_waves([{"name": "Move Group 1", "servers": ["mac-01"]}], {"web-01"})
+        self.assertEqual(waves, [])
+
+
+class ReplicationGateTests(unittest.TestCase):
+    def setUp(self):
+        self.project = {"pk": PROJECT_ID, "role_arn": "arn:aws:iam::210987654321:role/x", "region": "ap-south-1"}
+        self.session = MagicMock()
+        self.mgn = self.session.client.return_value
+        self.mgn.start_test.return_value = {"job": {"jobID": "job-1"}}
+        self.mgn.start_cutover.return_value = {"job": {"jobID": "job-2"}}
+        self.sources = []
+
+    def _source(self, host, state):
+        return {
+            "sourceServerID": f"s-{host}",
+            "sourceProperties": {"identificationHints": {"hostname": host}},
+            "dataReplicationInfo": {"dataReplicationState": state},
+            "lifeCycle": {"state": "READY_FOR_TEST"},
+        }
+
+    def _run(self, fn, *args):
+        with patch("app.aws_ops._sources", side_effect=lambda project: self.sources), patch(
+            "app.aws_ops._session", return_value=self.session
+        ), patch("app.aws_ops._apply_instance_types"):
+            return fn(self.project, *args)
+
+    def test_test_is_blocked_until_every_server_is_continuous(self):
+        self.sources = [self._source("db-01", "INITIAL_SYNC"), self._source("app-01", "CONTINUOUS")]
+        plan = {"servers": []}
+        with self.assertRaises(AwsOpError) as caught:
+            self._run(lambda project: aws_ops.start_test(project, plan, ["db-01", "app-01"], "wave-1"))
+        self.assertIn("db-01 (INITIAL_SYNC)", str(caught.exception))
+        self.mgn.start_test.assert_not_called()
+
+    def test_test_starts_when_wave_is_continuous_and_tagged(self):
+        self.sources = [self._source("db-01", "CONTINUOUS"), self._source("app-01", "CONTINUOUS")]
+        job = self._run(lambda project: aws_ops.start_test(project, {"servers": []}, ["db-01", "app-01"], "wave-1"))
+        self.assertEqual(job, "job-1")
+        _args, kwargs = self.mgn.start_test.call_args
+        self.assertEqual(sorted(kwargs["sourceServerIDs"]), ["s-app-01", "s-db-01"])
+        self.assertEqual(kwargs["tags"]["MigrateWave"], "wave-1")
+
+    def test_only_the_wave_servers_are_checked(self):
+        self.sources = [self._source("db-01", "CONTINUOUS")]
+        job = self._run(lambda project: aws_ops.start_test(project, {"servers": []}, ["db-01"], "wave-1"))
+        self.assertEqual(job, "job-1")
+
+    def test_cutover_has_the_same_gate(self):
+        self.sources = [self._source("web-01", "STALLED")]
+        with self.assertRaises(AwsOpError):
+            self._run(lambda project: aws_ops.start_cutover(project, ["web-01"], "wave-2"))
+        self.mgn.start_cutover.assert_not_called()
+
+    def test_finish_reports_partial_progress(self):
+        self.sources = [self._source("db-01", "CONTINUOUS"), self._source("app-01", "CONTINUOUS")]
+        error = ClientError({"Error": {"Code": "X", "Message": "not switched"}}, "FinalizeCutover")
+        self.mgn.finalize_cutover.side_effect = [None, error]
+        with self.assertRaises(AwsOpError) as caught:
+            self._run(lambda project: aws_ops.finish_wave(project, ["app-01", "db-01"]))
+        self.assertIn("Finished 1 of 2", str(caught.exception))
+
+
+class NetworkTests(unittest.TestCase):
+    def test_landing_zone_is_created_once_and_reused(self):
+        with mock_aws():
+            boto3.client("iam", region_name="ap-south-1").create_role(
+                RoleName="Migrate-test", AssumeRolePolicyDocument="{}"
+            )
+            role_arn = boto3.client("iam", region_name="ap-south-1").get_role(RoleName="Migrate-test")["Role"]["Arn"]
+            project = {"pk": PROJECT_ID, "name": "Shop", "region": "ap-south-1", "role_arn": role_arn}
+            plan = {"network": {"cidr": "10.40.0.0/16", "subnet": "10.40.1.0/24"}, "app_ports": [443]}
+            first = aws_ops.ensure_network(project, plan)
+            second = aws_ops.ensure_network(project, plan)
+            self.assertEqual(first, second)
+            ec2 = boto3.client("ec2", region_name="ap-south-1")
+            rules = ec2.describe_security_groups(GroupIds=[first["security_group_id"]])["SecurityGroups"][0]
+            ports = [rule["FromPort"] for rule in rules["IpPermissions"]]
+            self.assertEqual(ports, [443])
+
+
+class WaveFlowTests(unittest.TestCase):
+    def setUp(self):
+        self.mock = mock_aws()
+        self.mock.start()
+        boto3.client("dynamodb", region_name="ap-south-1").create_table(
+            TableName="migrate",
+            AttributeDefinitions=[
+                {"AttributeName": "pk", "AttributeType": "S"},
+                {"AttributeName": "sk", "AttributeType": "S"},
+            ],
+            KeySchema=[
+                {"AttributeName": "pk", "KeyType": "HASH"},
+                {"AttributeName": "sk", "KeyType": "RANGE"},
+            ],
+            BillingMode="PAY_PER_REQUEST",
+        )
+        _status, headers, _body = dispatch("POST", "/login", {}, b"password=dev", "http")
+        self.cookie = headers["set-cookie"].split(";", 1)[0]
+        self.session = MagicMock()
+        self.mgn = self.session.client.return_value
+        self.mgn.start_test.return_value = {"job": {"jobID": "t-1"}}
+        self.mgn.start_cutover.return_value = {"job": {"jobID": "c-1"}}
+        self.sources = {}
+        self.patches = [
+            patch("app.aws_ops.ensure_network", return_value={"vpc_id": "vpc-1", "subnet_id": "subnet-1", "security_group_id": "sg-1"}),
+            patch("app.aws_ops.prepare_replication"),
+            patch("app.aws_ops._sources", side_effect=lambda project: self._fake_sources()),
+            patch("app.aws_ops._session", return_value=self.session),
+            patch("app.aws_ops._apply_instance_types"),
+            patch("app.service.gemini.troubleshoot", return_value=""),
+        ]
+        for item in self.patches:
+            item.start()
+        self.project_id = self._build_project()
+
+    def tearDown(self):
+        for item in self.patches:
+            item.stop()
+        self.mock.stop()
+
+    def _auth(self):
+        return {"cookie": self.cookie, "host": "127.0.0.1:8000"}
+
+    def _fake_sources(self):
+        return [
+            {
+                "sourceServerID": f"s-{host}",
+                "sourceProperties": {"identificationHints": {"hostname": host}},
+                "dataReplicationInfo": {"dataReplicationState": state},
+                "lifeCycle": {"state": "READY_FOR_TEST"},
+            }
+            for host, state in self.sources.items()
+        ]
+
+    def _post(self, path, body=b""):
+        status, headers, _body = dispatch("POST", path, self._auth(), body, "http")
+        self.assertEqual(status, 303)
+        return headers
+
+    def _page(self):
+        return dispatch("GET", f"/projects/{self.project_id}", self._auth(), b"", "http")[2]
+
+    def _wave(self, host):
+        project = store.get_project(self.project_id)
+        return next(item for item in json.loads(project["waves_json"]) if item["servers"] == [host])
+
+    def _build_project(self):
+        headers = self._post(
+            "/projects", b"company=Northwind&name=Shop&region=ap-south-1&account_id=123456789012"
+        )
+        project_id = headers["location"].rsplit("/", 1)[-1]
+        self.project_id = project_id
+        token = self._page().split("--token ", 1)[1].split("<", 1)[0].strip()
+        for host in ("db-01", "web-01"):
+            payload = {"hostname": host, "cpu": 2, "ram_mb": 4096, "disk_gb": 40, "cpu_percent": 5, "ports": [443], "os_name": "Linux"}
+            status, _h, body = dispatch("POST", "/api/agents/checkin", {"x-agent-token": token}, json.dumps(payload).encode(), "http")
+            self.assertEqual(status, 200, body)
+        self._post(f"/projects/{project_id}/plan")
+        self._post(f"/projects/{project_id}/role", b"role_arn=arn%3Aaws%3Aiam%3A%3A210987654321%3Arole%2FMigrate-x")
+        self._post(f"/projects/{project_id}/approve")
+        return project_id
+
+    def test_waves_are_gated_step_by_step(self):
+        self.assertEqual(store.get_project(self.project_id)["stage"], "replicating")
+        self.assertEqual(self._wave("db-01")["stage"], "copying")
+
+        self.sources = {"db-01": "INITIAL_SYNC", "web-01": "CONTINUOUS"}
+        self._post(f"/projects/{self.project_id}/waves/wave-1/test")
+        self.assertEqual(self._wave("db-01")["stage"], "copying")
+        self.assertIn("Not ready", self._page())
+
+        self.sources["db-01"] = "CONTINUOUS"
+        self._post(f"/projects/{self.project_id}/waves/wave-1/test")
+        self.assertEqual(self._wave("db-01")["stage"], "testing")
+        self.assertIn("Test copies running", self._page())
+
+        self._post(f"/projects/{self.project_id}/waves/wave-1/switch")
+        self.assertEqual(self._wave("db-01")["stage"], "testing")
+
+        self._post(f"/projects/{self.project_id}/waves/wave-1/accept")
+        self._post(f"/projects/{self.project_id}/waves/wave-1/switch")
+        self.assertEqual(self._wave("db-01")["stage"], "ready")
+        self.assertIn("Tick the confirmation box first.", self._page())
+        self.mgn.start_cutover.assert_not_called()
+
+        self._post(f"/projects/{self.project_id}/waves/wave-1/switch", b"confirm=yes")
+        self.assertEqual(self._wave("db-01")["stage"], "switched")
+        self.mgn.start_cutover.assert_called_once()
+
+        self.mgn.finalize_cutover.assert_not_called()
+        self._post(f"/projects/{self.project_id}/waves/wave-1/finish")
+        self.assertEqual(self._wave("db-01")["stage"], "switched")
+        self.mgn.finalize_cutover.assert_not_called()
+
+    def test_finishing_every_wave_finishes_the_project(self):
+        self.sources = {"db-01": "CONTINUOUS", "web-01": "CONTINUOUS"}
+        for wave_id in ("wave-1", "wave-2"):
+            for step, body in (("test", b""), ("accept", b""), ("switch", b"confirm=yes"), ("finish", b"confirm=yes")):
+                self._post(f"/projects/{self.project_id}/waves/{wave_id}/{step}", body)
+        self.assertEqual(store.get_project(self.project_id)["stage"], "finished")
+        self.assertEqual(self.mgn.finalize_cutover.call_count, 2)
+
+    def test_rollback_keeps_the_project_open_and_skips_mgn(self):
+        self.sources = {"db-01": "CONTINUOUS", "web-01": "CONTINUOUS"}
+        for step, body in (("test", b""), ("accept", b""), ("switch", b"confirm=yes"), ("rollback", b"")):
+            self._post(f"/projects/{self.project_id}/waves/wave-1/{step}", body)
+        self.assertEqual(self._wave("db-01")["stage"], "rolled_back")
+        self.mgn.finalize_cutover.assert_not_called()
+        self.assertEqual(store.get_project(self.project_id)["stage"], "replicating")
+        self.assertIn("Recorded as rolled back", self._page())
+
+    def test_unknown_wave_or_step_is_not_found(self):
+        status, _h, _b = dispatch("POST", f"/projects/{self.project_id}/waves/wave-9/test", self._auth(), b"", "http")
+        self.assertEqual(status, 404)
+        status, _h, _b = dispatch("POST", f"/projects/{self.project_id}/waves/wave-1/delete", self._auth(), b"", "http")
+        self.assertEqual(status, 404)
+
+
+if __name__ == "__main__":
+    unittest.main()

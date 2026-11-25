@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -128,6 +129,10 @@ def save_plan(project_id: str, plan_json: str) -> None:
             ExpressionAttributeNames={"#stage": "stage"},
             ExpressionAttributeValues={":stage": "plan_ready"},
         )
+
+
+def save_waves(project_id: str, waves: list[dict]) -> None:
+    _update_meta(project_id, {"waves_json": json.dumps(waves)})
 
 
 def save_network(project_id: str, network_json: str) -> None:

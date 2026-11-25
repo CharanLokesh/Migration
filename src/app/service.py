@@ -13,7 +13,7 @@ from pathlib import Path
 from app import aws_ops, gemini, store
 from app.aws_ops import AwsOpError
 from app.pages import access_template, home_page, login_page, policies, project_page, stylesheet
-from app.planner import MIN_DISCOVERY_DAYS, build_plan
+from app.planner import MIN_DISCOVERY_DAYS, build_plan, build_waves
 
 AGENT_PATH = Path(__file__).resolve().parents[1] / "agent" / "discover.py"
 
@@ -48,6 +48,8 @@ def dispatch(method: str, path: str, headers: dict, body: bytes, scheme: str) ->
             return _download_access(project_id)
         if method == "GET" and not action:
             return _show(project_id, headers, scheme)
+        if method == "POST" and action == "waves" and len(parts) == 5:
+            return _wave(project_id, parts[3], parts[4], body)
         if method == "POST" and action:
             return _act(project_id, action, body)
     return 404, {"content-type": "text/plain; charset=utf-8"}, "Not found"
@@ -104,7 +106,7 @@ def _show(project_id: str, headers: dict, scheme: str) -> tuple[int, dict, str]:
         account = aws_ops.tool_account_id()
     except AwsOpError:
         account = "your-tool-account"
-    trust, permissions = policies(account, project_id)
+    trust, permissions = policies(account, project_id, project["region"])
     days = _discovery_days(project)
     if not project.get("discovery_started_at"):
         day_note = "The 14 day window starts when the first server checks in."
@@ -119,6 +121,7 @@ def _show(project_id: str, headers: dict, scheme: str) -> tuple[int, dict, str]:
         "events": store.list_events(project_id),
         "plan": plan,
         "network": network,
+        "waves": json.loads(project.get("waves_json") or "[]"),
         "account": account,
         "trust": trust,
         "permissions": permissions,
@@ -144,9 +147,6 @@ def _act(project_id: str, action: str, body: bytes) -> tuple[int, dict, str]:
         "plan": _build_plan,
         "approve": _approve,
         "refresh": _refresh,
-        "test": _test,
-        "accept": _accept,
-        "cutover": _cutover,
     }
     if action not in handlers:
         return 404, {"content-type": "text/plain; charset=utf-8"}, "Not found"
@@ -185,7 +185,9 @@ def _build_plan(project, _body: bytes) -> None:
         store.add_event(project["pk"], f"Plan was not saved. {exc}")
         return
     store.save_plan(project["pk"], json.dumps(plan))
-    store.add_event(project["pk"], f"Plan saved for {plan['application']}.")
+    copyable = {server["hostname"].lower() for server in aws_ops.servers_for_replication(servers)}
+    store.save_waves(project["pk"], build_waves(plan["move_groups"], copyable))
+    store.add_event(project["pk"], f"Plan saved for {plan['application']}. {len(plan['move_groups'])} waves ready.")
 
 
 def _approve(project, _body: bytes) -> None:
@@ -222,49 +224,73 @@ def _refresh(project, _body: bytes) -> None:
     store.add_event(project["pk"], f"Replication status refreshed for {len(matched)} servers.")
 
 
-def _test(project, _body: bytes) -> None:
-    if project["stage"] != "replicating":
-        store.set_error(project["pk"], "A test starts while replication is running.")
-        return
+WAVE_STEPS = {
+    "test": ("copying", "testing"),
+    "accept": ("testing", "ready"),
+    "switch": ("ready", "switched"),
+    "finish": ("switched", "verified"),
+    "rollback": ("switched", "rolled_back"),
+}
+
+
+def _wave(project_id: str, wave_id: str, step: str, body: bytes) -> tuple[int, dict, str]:
+    project = store.get_project(project_id)
+    if project is None:
+        return 404, {"content-type": "text/plain; charset=utf-8"}, "Migration not found"
+    waves = json.loads(project.get("waves_json") or "[]")
+    wave = next((item for item in waves if item.get("id") == wave_id), None)
+    if wave is None or step not in WAVE_STEPS:
+        return 404, {"content-type": "text/plain; charset=utf-8"}, "Not found"
+    where = f"/projects/{project_id}"
+    name = wave["name"]
+    before, after = WAVE_STEPS[step]
+    if wave["stage"] != before:
+        store.set_error(project_id, f"{name} is not ready for this step.")
+        return _redirect(where)
+    if step in {"switch", "finish"} and _form(body).get("confirm") != "yes":
+        store.set_error(project_id, "Tick the confirmation box first.")
+        return _redirect(where)
     try:
-        job_id = aws_ops.start_test(project, json.loads(project["plan_json"]), store.list_servers(project["pk"]))
+        if step == "test":
+            job_id = aws_ops.start_test(project, json.loads(project["plan_json"]), wave["servers"], wave_id)
+            wave["job_ids"].append(job_id)
+            store.add_event(project_id, f"{name} test copies launched. Job {job_id}.")
+        elif step == "switch":
+            job_id = aws_ops.start_cutover(project, wave["servers"], wave_id)
+            wave["job_ids"].append(job_id)
+            store.add_event(
+                project_id,
+                f"{name} switched to AWS. Job {job_id}. Move DNS, check the application, then finish the wave. "
+                "Replication continues until you finish.",
+            )
+        elif step == "finish":
+            count = aws_ops.finish_wave(project, wave["servers"])
+            store.add_event(project_id, f"{name} finished. Replication ended for {count} servers.")
+        else:
+            store.add_event(
+                project_id,
+                f"{name} rolled back. Point DNS at the source servers and start them. Terminate the new copies "
+                "in the console if you do not need them. The tool does not revert MGN.",
+            )
     except AwsOpError as exc:
-        _breakage(project, f"Test launch did not start. {exc}")
-        return
-    store.set_stage(project["pk"], "testing")
-    store.add_event(project["pk"], f"Test copies launched. Job {job_id}.")
-
-
-def _accept(project, _body: bytes) -> None:
-    if project["stage"] != "testing":
-        store.set_error(project["pk"], "Accept the test after the test copies are launched.")
-        return
-    store.set_stage(project["pk"], "ready_for_cutover")
-    store.add_event(project["pk"], "Test accepted. Cutover stays on its own button.")
-
-
-def _cutover(project, body: bytes) -> None:
-    if project["stage"] != "ready_for_cutover":
-        store.set_error(project["pk"], "Cutover opens only after the test is accepted.")
-        return
-    if _form(body).get("confirm") != "yes":
-        store.set_error(project["pk"], "Tick the confirmation box to launch cutover.")
-        return
-    try:
-        job_id = aws_ops.start_cutover(project, store.list_servers(project["pk"]))
-    except AwsOpError as exc:
-        _breakage(project, f"Cutover did not start. {exc}")
-        return
-    store.set_stage(project["pk"], "cutover_launched")
-    store.add_event(project["pk"], f"Cutover launched. Job {job_id}. Point DNS at the new instances, then stop the sources.")
+        verb = {"test": "test did not start", "switch": "switch did not start"}.get(step, "did not finish")
+        _breakage(project, f"{name} {verb}. {exc}")
+        return _redirect(where)
+    wave["stage"] = after
+    store.save_waves(project_id, waves)
+    store.set_error(project_id, "")
+    if all(item["stage"] == "verified" for item in waves) and project.get("stage") != "finished":
+        store.set_stage(project_id, "finished")
+    return _redirect(where)
 
 
 def _download_access(project_id: str) -> tuple[int, dict, str]:
-    if store.get_project(project_id) is None:
+    project = store.get_project(project_id)
+    if project is None:
         return 404, {"content-type": "text/plain; charset=utf-8"}, "Migration not found"
     try:
         account = aws_ops.tool_account_id()
-        text = access_template(account, project_id)
+        text = access_template(account, project_id, project["region"])
     except (AwsOpError, ValueError) as exc:
         return 400, {"content-type": "text/plain; charset=utf-8"}, str(exc)
     headers = {
