@@ -84,7 +84,7 @@ def page(title: str, body: str, signed_in: bool = True) -> str:
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{e(title)}</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,520;9..144,640&family=Outfit:wght@400;500;600&display=swap">
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;650;700&family=JetBrains+Mono:wght@400;500&display=swap">
   <link rel="stylesheet" href="/static/app.css">
 </head>
 <body>
@@ -372,7 +372,7 @@ def _wave_card(project_id: str, wave: dict, servers: dict, move_targets: list[di
         for host in wave["servers"]
     )
     return f"""
-    <section class="stage wave">
+    <section class="stage wave wave-{e(wave['stage'])}">
       <p class="kicker">{e(wave['name'])}</p>
       <h2>{e(WAVE_LABEL.get(wave['stage'], wave['stage']))}{' · archived' if wave.get('archived') else ''}</h2>
       <p class="help">{e(WAVE_RUNBOOK.get(wave['stage'], ''))}</p>
