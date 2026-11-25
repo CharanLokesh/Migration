@@ -115,3 +115,15 @@ Do not commit `.env` or paste the key into this file.
 Log in with the password you set. Projects from `http://127.0.0.1:8765` are not copied. Create the client again on this URL, download a new access template, and deploy that template in the client account before **Create this network**.
 
 The old role `Migrate-9e53891a7c8d` only matches the local project. A new project gets a new id and needs a new template.
+
+## 7. Deploy from GitHub (manual, dev)
+
+The workflow `.github/workflows/deploy.yml` deploys the code to the existing `migrate` function. It runs only when someone starts it by hand, and only from the `dev` branch. It does not change environment variables, the table, or the function URL.
+
+One-time setup in the repository:
+
+1. **Environment `dev`:** Settings, Environments, New environment. Add required reviewers so a second person approves each deploy.
+2. **Secret `AWS_DEPLOY_ROLE_ARN`:** the ARN of an IAM role that trusts GitHub's OIDC provider for this repository, with `lambda:UpdateFunctionCode` and `lambda:GetFunction` on `arn:aws:lambda:ap-south-1:263953132122:function:migrate`. Store it as an environment secret on `dev`.
+3. **Variable `FUNCTION_URL`:** the function URL from section 5, stored as an environment variable on `dev`.
+
+To deploy: Actions, **Deploy console**, Run workflow, and choose branch `dev`. The run stops if it was started from any other branch.

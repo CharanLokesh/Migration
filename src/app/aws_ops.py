@@ -394,15 +394,11 @@ def servers_for_replication(servers: list) -> list:
     return [server for server in servers if classify_os(server.get("os_name") or "") != "mac"]
 
 
-def match_sources(project, servers: list) -> list[dict]:
-    eligible = servers_for_replication(servers)
-    if servers and not eligible:
-        raise AwsOpError(
-            "None of these servers can be copied. Amazon's replication agent runs on Windows and Linux only."
-        )
-    wanted = {server["hostname"].lower(): server for server in eligible}
+def _find_sources(project, hostnames) -> tuple[list[dict], list[str]]:
+    """Source servers in MGN for these hostnames, and the hostnames MGN has not seen yet."""
+    wanted = {str(name).lower() for name in hostnames}
     matched = []
-    missing = set(wanted)
+    found = set()
     for source in _sources(project):
         if source.get("isArchived"):
             continue
@@ -410,21 +406,50 @@ def match_sources(project, servers: list) -> list[dict]:
         hostname = (hints.get("hostname") or hints.get("fqdn") or "").split(".")[0].lower()
         if hostname not in wanted:
             continue
-        missing.discard(hostname)
+        found.add(hostname)
         matched.append(
             {
                 "hostname": hostname,
                 "source_id": source["sourceServerID"],
                 "replication_state": source.get("dataReplicationInfo", {}).get("dataReplicationState", ""),
                 "lifecycle_state": source.get("lifeCycle", {}).get("state", ""),
+                "tested": bool(source.get("lifeCycle", {}).get("lastTest", {}).get("initiated")),
+                "test_finalized": bool(source.get("lifeCycle", {}).get("lastTest", {}).get("finalized")),
             }
         )
-    if missing:
-        names = ", ".join(sorted(missing))
+    return matched, sorted(wanted - found)
+
+
+def _not_registered(names: list[str]) -> AwsOpError:
+    return AwsOpError(
+        "The replication agent has not registered these servers yet: "
+        f"{', '.join(names)}. Run the replication command on each of them, then refresh."
+    )
+
+
+def match_sources(project, servers: list) -> list[dict]:
+    eligible = servers_for_replication(servers)
+    if servers and not eligible:
         raise AwsOpError(
-            "The replication agent has not registered these servers yet: "
-            f"{names}. Run the replication command on each of them, then refresh."
+            "None of these servers can be copied. Amazon's replication agent runs on Windows and Linux only."
         )
+    matched, missing = _find_sources(project, [server["hostname"] for server in eligible])
+    if missing:
+        raise _not_registered(missing)
+    return matched
+
+
+def _ready_sources(project, hostnames) -> list[dict]:
+    """Servers in one wave, only if every one of them is replicating continuously."""
+    if not hostnames:
+        raise AwsOpError("This wave has no servers that can be copied.")
+    matched, missing = _find_sources(project, hostnames)
+    if missing:
+        raise _not_registered(missing)
+    stalled = [item for item in matched if item["replication_state"] != "CONTINUOUS"]
+    if stalled:
+        names = ", ".join(f"{item['hostname']} ({item['replication_state'] or 'no state yet'})" for item in stalled)
+        raise AwsOpError(f"Not ready. Wait until every server in this wave shows Continuous replication: {names}.")
     return matched
 
 
@@ -454,20 +479,93 @@ def _apply_instance_types(project, plan: dict, matched: list[dict]) -> None:
         raise _client_error(exc) from exc
 
 
-def start_test(project, plan: dict, servers: list) -> str:
-    matched = match_sources(project, servers)
+def _tags(project, wave_id: str) -> dict:
+    return {"MigrateProjectId": project["pk"], "MigrateWave": wave_id}
+
+
+def start_test(project, plan: dict, hostnames: list[str], wave_id: str) -> str:
+    matched = _ready_sources(project, hostnames)
     _apply_instance_types(project, plan, matched)
     try:
-        job = _session(project).client("mgn").start_test(sourceServerIDs=[item["source_id"] for item in matched])
+        job = _session(project).client("mgn").start_test(
+            sourceServerIDs=[item["source_id"] for item in matched],
+            tags=_tags(project, wave_id),
+        )
     except (ClientError, BotoCoreError) as exc:
         raise _client_error(exc) from exc
     return job.get("job", {}).get("jobID", "")
 
 
-def start_cutover(project, servers: list) -> str:
-    matched = match_sources(project, servers)
+def start_cutover(project, hostnames: list[str], wave_id: str) -> str:
+    matched = _ready_sources(project, hostnames)
     try:
-        job = _session(project).client("mgn").start_cutover(sourceServerIDs=[item["source_id"] for item in matched])
+        job = _session(project).client("mgn").start_cutover(
+            sourceServerIDs=[item["source_id"] for item in matched],
+            tags=_tags(project, wave_id),
+        )
     except (ClientError, BotoCoreError) as exc:
         raise _client_error(exc) from exc
     return job.get("job", {}).get("jobID", "")
+
+
+def _each_source(project, hostnames: list[str], call, verb: str) -> int:
+    """Run one MGN call per server in the wave. Stops at the first failure and says how far it got."""
+    matched, missing = _find_sources(project, hostnames)
+    if missing:
+        raise _not_registered(missing)
+    mgn = _session(project).client("mgn")
+    done = 0
+    for item in matched:
+        try:
+            call(mgn, item["source_id"])
+        except (ClientError, BotoCoreError) as exc:
+            message = _client_error(exc)
+            raise AwsOpError(
+                f"{verb.capitalize()} {done} of {len(matched)} servers, then stopped at {item['hostname']}. {message} "
+                f"Fix the cause and try again. Servers already done stay done."
+            ) from exc
+        done += 1
+    return done
+
+
+def finish_wave(project, hostnames: list[str]) -> int:
+    """End replication for these servers. After this, MGN cannot roll them back."""
+    return _each_source(
+        project,
+        hostnames,
+        lambda mgn, source_id: mgn.finalize_cutover(sourceServerID=source_id),
+        "finished",
+    )
+
+
+def archive_wave(project, hostnames: list[str]) -> int:
+    """Mark the source servers archived in MGN. Only after the wave is finished."""
+    return _each_source(
+        project,
+        hostnames,
+        lambda mgn, source_id: mgn.mark_as_archived(sourceServerID=source_id),
+        "archived",
+    )
+
+
+def test_status(project, hostnames: list[str], job_ids: list[str]) -> dict:
+    """What MGN reports about this wave's test. It does not judge the application; that is the sign-off."""
+    matched, missing = _find_sources(project, hostnames)
+    try:
+        mgn = _session(project).client("mgn")
+        jobs = []
+        for job_id in job_ids:
+            items = mgn.describe_jobs(filters={"jobIDs": [job_id]}).get("items", [])
+            jobs.append({"job_id": job_id, "status": items[0].get("status", "UNKNOWN") if items else "NOT_FOUND"})
+    except (ClientError, BotoCoreError) as exc:
+        raise _client_error(exc) from exc
+    servers = [
+        {
+            "hostname": item["hostname"],
+            "state": item["lifecycle_state"],
+            "tested": item["tested"],
+            "test_finalized": item["test_finalized"],
+        }
+        for item in matched
+    ]
+    return {"servers": servers, "missing": missing, "jobs": jobs}

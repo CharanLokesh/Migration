@@ -8,26 +8,53 @@ from __future__ import annotations
 
 import html
 import json
+import textwrap
 from pathlib import Path
 
 CSS = Path(__file__).parent / "static" / "app.css"
 
+# Stages from the older one-test-for-everything flow are still shown as waves, so old projects keep working.
 FLOW = [
     ("servers", "Servers", {"created", "discovering"}),
     ("plan", "Plan", {"plan_ready"}),
-    ("copy", "Copy", {"replicating"}),
-    ("test", "Test", {"testing"}),
-    ("switch", "Switch", {"ready_for_cutover", "cutover_launched"}),
+    ("waves", "Migrate", {"replicating", "testing", "ready_for_cutover", "cutover_launched", "finished"}),
 ]
 
 STAGE_LABEL = {
     "created": "Add servers",
     "discovering": "Reading servers",
     "plan_ready": "Review the plan",
-    "replicating": "Copying disks",
-    "testing": "Test running",
-    "ready_for_cutover": "Ready to switch",
-    "cutover_launched": "Switched",
+    "replicating": "Migrating in waves",
+    "testing": "Migrating in waves",
+    "ready_for_cutover": "Migrating in waves",
+    "cutover_launched": "Migrating in waves",
+    "finished": "Finished",
+}
+
+WAVE_LABEL = {
+    "copying": "Copying disks",
+    "testing": "Test copies running",
+    "ready": "Test accepted, ready to switch",
+    "switched": "Switched, verify and move DNS",
+    "verified": "Finished",
+    "rolled_back": "Rolled back to the source servers",
+}
+
+# What to do at each wave stage. Shown on the wave card so the person runs the cutover, not just the button.
+WAVE_RUNBOOK = {
+    "copying": "Wait until every server in this wave shows Continuous replication. Agree the test window with the client.",
+    "testing": "Sign in to the test copies, open the application, and check the data. The original servers are still live. Accept only when the test passes.",
+    "ready": (
+        "Before you switch: lower the DNS TTL for the application names at least a day ahead, back up the source "
+        "servers, and confirm the client's change window. Switching launches the production copies. It does not move DNS."
+    ),
+    "switched": (
+        "Check that the new servers answer, then move DNS to them and watch the application for the agreed period. "
+        "Keep the source servers running until you finish this wave. To roll back now, point DNS at the source "
+        "servers and start them, then record the rollback."
+    ),
+    "verified": "Replication has ended for these servers. The source servers can be decommissioned on the client's schedule.",
+    "rolled_back": "Recorded as rolled back. The source servers are the live service. Decide with the client what happens next.",
 }
 
 REGIONS = [
@@ -57,7 +84,7 @@ def page(title: str, body: str, signed_in: bool = True) -> str:
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{e(title)}</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,520;9..144,640&family=Outfit:wght@400;500;600&display=swap">
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;650;700&family=JetBrains+Mono:wght@400;500&display=swap">
   <link rel="stylesheet" href="/static/app.css">
 </head>
 <body>
@@ -184,13 +211,7 @@ def _step(view: dict) -> str:
         return _servers(view)
     if stage == "plan_ready":
         return _plan(view)
-    if stage == "replicating":
-        return _copy(view)
-    if stage == "testing":
-        return _test(view)
-    if stage == "ready_for_cutover":
-        return _switch(view)
-    return _done(view)
+    return _waves(view)
 
 
 def _servers(view: dict) -> str:
@@ -270,82 +291,186 @@ def _plan(view: dict) -> str:
       </div>
       {_move_groups(plan)}
       {_spend(plan)}
+      {_region_costs(plan)}
       {_blockers(plan)}
       <div class="actions">{rebuild}</div>
       {action}
     </section>"""
 
 
-def _copy(view: dict) -> str:
-    project = view["project"]
-    network = view.get("network") or {}
-    made = ""
-    if network:
-        made = (
-            f"<p class='help'>Network created. VPC {e(network.get('vpc_id'))}, "
-            f"subnet {e(network.get('subnet_id'))}.</p>"
-        )
-    rows = _server_rows(view["servers"], show_copy=True)
+def _region_costs(plan: dict) -> str:
+    rows = "".join(
+        f"<tr><td>{e(REGION_NAMES.get(item['region'], item['region']))}</td>"
+        f"<td>{_money(item['total_monthly_usd'])}</td></tr>"
+        for item in plan.get("region_costs") or []
+    )
+    if not rows:
+        return ""
     return f"""
+      <p class="help">Same servers in each region, per month, compute and storage.</p>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Region</th><th>Estimated monthly</th></tr></thead>
+        <tbody>{rows}</tbody>
+      </table></div>"""
+
+
+def _waves(view: dict) -> str:
+    project = view["project"]
+    waves = view.get("waves") or []
+    made = ""
+    if view.get("network"):
+        made = (
+            f"<p class='help'>Network created. VPC {e(view['network'].get('vpc_id'))}, "
+            f"subnet {e(view['network'].get('subnet_id'))}.</p>"
+        )
+    commands = _replication_commands(view.get("replication_commands") or [])
+    servers = {server["hostname"]: server for server in view["servers"]}
+    table_servers = _server_rows(view["servers"], show_copy=True)
+    if not waves:
+        return f"""
     <section class="stage">
-      <p class="kicker">Step 3</p>
-      <h2>The disks are copying</h2>
-      <p class="help">Install Amazon's replication agent with the command for that server's operating system. The live servers stay in production while the copy runs. Come back and launch a test when a server shows as ready.</p>
+      <p class="kicker">Migrate</p>
+      <h2>Install the replication agent</h2>
+      <p class="help">Each move group becomes a wave once the plan is built. Install the agent on each server with the command for its operating system.</p>
       {made}
-      {_replication_commands(view.get("replication_commands") or [])}
+      {commands}
       <table>
         <thead><tr><th>Server</th><th>Machine</th><th>Disk</th><th>Copy</th></tr></thead>
+        <tbody>{table_servers}</tbody>
+      </table>
+      <div class="actions">{_button(project['pk'], "refresh", "Refresh status", "quiet")}</div>
+    </section>"""
+    done = sum(1 for wave in waves if wave["stage"] == "verified")
+    movable = len(waves) > 1 and all(wave["stage"] == "copying" for wave in waves)
+    cross = "".join(
+        f"<li>{e(link['source'])} ({e(link['source_wave'])}) → {e(link['target'])} ({e(link['target_wave'])}) "
+        f"on port {e(link['port'])}. These servers talk to each other across waves. Check the application "
+        f"still works between the two moves.</li>"
+        for link in view.get("cross_links") or []
+    )
+    warning = f'<section class="advice"><p class="kicker">Connections across waves</p><ul>{cross}</ul></section>' if cross else ""
+    cards = "".join(_wave_card(project["pk"], wave, servers, waves if movable else None) for wave in waves)
+    return f"""
+    <section class="stage">
+      <p class="kicker">Migrate</p>
+      <h2>{done} of {len(waves)} waves finished</h2>
+      <p class="help">Each wave moves one group of servers that depend on each other. Work through them in order. Each wave has its own test and its own switch, so one wave can go live while another is still copying.</p>
+      {made}
+      {commands}
+      {warning}
+      <div class="actions">{_button(project['pk'], "refresh", "Refresh status", "quiet")}</div>
+    </section>
+    {cards}"""
+
+
+def _wave_card(project_id: str, wave: dict, servers: dict, move_targets: list[dict] | None) -> str:
+    head = "<th>Move to</th>" if move_targets else ""
+    rows = "".join(
+        f"<tr><td>{e(host)}</td><td>{e((servers.get(host) or {}).get('replication_state') or 'Waiting for replication')}</td>"
+        + (_move_form(project_id, host, wave, move_targets) if move_targets else "")
+        + "</tr>"
+        for host in wave["servers"]
+    )
+    return f"""
+    <section class="stage wave wave-{e(wave['stage'])}">
+      <p class="kicker">{e(wave['name'])}</p>
+      <h2>{e(WAVE_LABEL.get(wave['stage'], wave['stage']))}{' · archived' if wave.get('archived') else ''}</h2>
+      <p class="help">{e(WAVE_RUNBOOK.get(wave['stage'], ''))}</p>
+      <div class="table-wrap">
+      <table>
+        <thead><tr><th>Server</th><th>Copy</th>{head}</tr></thead>
         <tbody>{rows}</tbody>
       </table>
-      <div class="actions">
-        {_button(project['pk'], "refresh", "Refresh status", "quiet")}
-        {_button(project['pk'], "test", "Launch a test", "primary")}
       </div>
+      {_test_check(wave)}
+      {_wave_actions(project_id, wave)}
     </section>"""
 
 
-def _test(view: dict) -> str:
-    project = view["project"]
+def _move_form(project_id: str, host: str, wave: dict, targets: list[dict]) -> str:
+    options = "".join(
+        f'<option value="{e(item["id"])}"{" selected" if item["id"] == wave["id"] else ""}>{e(item["name"])}</option>'
+        for item in targets
+    )
+    return (
+        f'<td><form class="inline" method="post" action="/projects/{e(project_id)}/waves/move">'
+        f'<input type="hidden" name="server" value="{e(host)}">'
+        f'<select name="to" aria-label="Move {e(host)} to">{options}</select>'
+        f'<button class="quiet" type="submit">Move</button></form></td>'
+    )
+
+
+def _test_check(wave: dict) -> str:
+    check = wave.get("test_check")
+    if not check:
+        return ""
+    lines = "".join(
+        f"<li>{e(item['hostname'])}: MGN state {e(item['state'] or 'unknown')}, "
+        f"test {'started' if item['tested'] else 'not started'}"
+        f"{', finalized' if item['test_finalized'] else ''}</li>"
+        for item in check.get("servers") or []
+    )
+    jobs = ", ".join(f"{e(job['job_id'])} {e(job['status'])}" for job in check.get("jobs") or []) or "none"
+    missing = (
+        f"<p class='alert bad'>Not registered in MGN: {e(', '.join(check['missing']))}</p>"
+        if check.get("missing") else ""
+    )
     return f"""
-    <section class="stage">
-      <p class="kicker">Step 4</p>
-      <h2>Look at the test copies</h2>
-      <p class="help">These machines are not serving your users. Sign in, open the application, and check that the data looks right. The original servers are still live.</p>
-      <div class="actions">
-        {_button(project['pk'], "refresh", "Refresh status", "quiet")}
-        {_button(project['pk'], "accept", "The test passed", "primary")}
-      </div>
-    </section>"""
+      <p class="kicker">What MGN reports · checked {e(check.get('at', ''))}</p>
+      <p class="help">Test jobs: {jobs}. This is what MGN reports, not whether the application works. The sign-off is yours.</p>
+      <ul>{lines}</ul>
+      {missing}"""
 
 
-def _switch(view: dict) -> str:
-    project = view["project"]
-    return f"""
-    <section class="stage">
-      <div class="switch">
-        <p class="kicker">Step 5</p>
-        <h2>Switch them to AWS</h2>
-        <p class="help">This launches the production copies. After they are up, point DNS at them and then stop the old servers. The switch does not happen until you confirm it.</p>
-        <form method="post" action="/projects/{e(project['pk'])}/cutover">
-          <label class="check"><input type="checkbox" name="confirm" value="yes"> I have agreed to switch.</label>
-          <button class="serious" type="submit">Switch to AWS</button>
-        </form>
-      </div>
-    </section>"""
+def _wave_actions(project_id: str, wave: dict) -> str:
+    stage = wave["stage"]
+    wave_id = wave["id"]
+    if stage == "copying":
+        return _wave_form(project_id, wave_id, "test", "Launch a test", "primary")
+    if stage == "testing":
+        return (
+            _wave_form(project_id, wave_id, "check", "Check the test in MGN", "quiet")
+            + _wave_form(project_id, wave_id, "accept", "The test passed", "primary")
+        )
+    if stage == "ready":
+        return _wave_form(
+            project_id,
+            wave_id,
+            "switch",
+            "Switch this wave to AWS",
+            "serious",
+            check="I have agreed to switch this wave.",
+        )
+    if stage == "switched":
+        return (
+            _wave_form(
+                project_id,
+                wave_id,
+                "finish",
+                "Finish this wave",
+                "primary",
+                check="DNS has moved and the application is verified. Replication for these servers will end.",
+            )
+            + _wave_form(project_id, wave_id, "rollback", "Record a rollback", "quiet")
+        )
+    if stage == "verified" and not wave.get("archived"):
+        return _wave_form(
+            project_id,
+            wave_id,
+            "archive",
+            "Archive the source servers in MGN",
+            "quiet",
+            check="The old servers are no longer needed for this wave.",
+        )
+    return ""
 
 
-def _done(view: dict) -> str:
-    network = view.get("network") or {}
-    where = ""
-    if network.get("vpc_id"):
-        where = f"<p class='help'>The new machines are in VPC {e(network.get('vpc_id'))}.</p>"
-    return f"""
-    <section class="stage">
-      <p class="kicker">Finished launching</p>
-      <h2>Point DNS at the new servers</h2>
-      <p>The production copies are launching in the client's account. When they answer, move the DNS names, watch the application, and then stop the old servers.</p>
-      {where}
-    </section>"""
+def _wave_form(project_id: str, wave_id: str, step: str, label: str, kind: str, check: str = "") -> str:
+    box = f'<label class="check"><input type="checkbox" name="confirm" value="yes"> {e(check)}</label>' if check else ""
+    return (
+        f'<form method="post" action="/projects/{e(project_id)}/waves/{e(wave_id)}/{e(step)}">'
+        f"{box}<div class=\"actions\"><button class=\"{e(kind)}\" type=\"submit\">{e(label)}</button></div></form>"
+    )
 
 
 def _inventory_rows(servers: list[dict]) -> str:
@@ -520,7 +645,96 @@ def _button(project_id: str, action: str, label: str, kind: str) -> str:
     )
 
 
-def policies(account_id: str, project_id: str) -> tuple[str, str]:
+EC2_ACTIONS = (
+    "AssociateRouteTable",
+    "AttachInternetGateway",
+    "AuthorizeSecurityGroupIngress",
+    "CreateInternetGateway",
+    "CreateLaunchTemplateVersion",
+    "CreateRoute",
+    "CreateRouteTable",
+    "CreateSecurityGroup",
+    "CreateSubnet",
+    "CreateTags",
+    "CreateVpc",
+    "DescribeSecurityGroups",
+    "DescribeSubnets",
+    "DescribeVpcs",
+    "ModifySubnetAttribute",
+    "ModifyVpcAttribute",
+)
+
+# Every MGN call in aws_ops.py. A test checks that this list covers all of them.
+MGN_ACTIONS = (
+    "DescribeJobs",
+    "DescribeLaunchConfigurationTemplates",
+    "CreateLaunchConfigurationTemplate",
+    "DescribeReplicationConfigurationTemplates",
+    "CreateReplicationConfigurationTemplate",
+    "UpdateReplicationConfigurationTemplate",
+    "DescribeSourceServers",
+    "FinalizeCutover",
+    "GetLaunchConfiguration",
+    "InitializeService",
+    "MarkAsArchived",
+    "StartCutover",
+    "StartTest",
+    "UpdateLaunchConfiguration",
+)
+
+# The MGN roles the tool creates in the client account. Their names all start with this prefix.
+MIGRATION_ROLE = "arn:aws:iam::${AWS::AccountId}:role/service-role/AWSApplicationMigration*"
+MIGRATION_POLICIES = (
+    "arn:aws:iam::aws:policy/service-role/AWSApplicationMigration*",
+    "arn:aws:iam::aws:policy/service-role/AWSElasticDisasterRecoveryEc2InstancePolicy",
+    "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore",
+)
+
+
+def _access_statements(region: str, sub: bool) -> list[dict]:
+    def resource(text: str):
+        return {"Fn::Sub": text} if sub else text
+
+    region_only = {"StringEquals": {"aws:RequestedRegion": region}}
+    return [
+        {
+            "Sid": "NetworkInClientRegion",
+            "Effect": "Allow",
+            "Action": [f"ec2:{action}" for action in EC2_ACTIONS],
+            "Resource": "*",
+            "Condition": region_only,
+        },
+        {
+            "Sid": "MigrationServiceInClientRegion",
+            "Effect": "Allow",
+            "Action": [f"mgn:{action}" for action in MGN_ACTIONS],
+            "Resource": "*",
+            "Condition": region_only,
+        },
+        {
+            "Sid": "MigrationRolesOnly",
+            "Effect": "Allow",
+            "Action": ["iam:GetRole", "iam:CreateRole"],
+            "Resource": resource(MIGRATION_ROLE),
+        },
+        {
+            "Sid": "AttachOnlyMigrationPolicies",
+            "Effect": "Allow",
+            "Action": ["iam:AttachRolePolicy"],
+            "Resource": resource(MIGRATION_ROLE),
+            "Condition": {"ArnLike": {"iam:PolicyARN": list(MIGRATION_POLICIES)}},
+        },
+        {
+            "Sid": "MgnServiceLinkedRole",
+            "Effect": "Allow",
+            "Action": ["iam:CreateServiceLinkedRole"],
+            "Resource": resource("arn:aws:iam::${AWS::AccountId}:role/aws-service-role/mgn.amazonaws.com/*"),
+            "Condition": {"StringEquals": {"iam:AWSServiceName": "mgn.amazonaws.com"}},
+        },
+    ]
+
+
+def policies(account_id: str, project_id: str, region: str) -> tuple[str, str]:
     trust = {
         "Version": "2012-10-17",
         "Statement": [
@@ -532,34 +746,11 @@ def policies(account_id: str, project_id: str) -> tuple[str, str]:
             }
         ],
     }
-    permissions = {
-        "Version": "2012-10-17",
-        "Statement": [
-            {"Effect": "Allow", "Action": list(actions), "Resource": "*"}
-            for actions in ACCESS_ACTIONS
-        ],
-    }
+    permissions = {"Version": "2012-10-17", "Statement": _access_statements(region, sub=False)}
     return json.dumps(trust, indent=2), json.dumps(permissions, indent=2)
 
 
-ACCESS_ACTIONS = (
-    ("ec2:*", "mgn:*"),
-    (
-        "iam:AddRoleToInstanceProfile",
-        "iam:AttachRolePolicy",
-        "iam:CreateInstanceProfile",
-        "iam:CreateRole",
-        "iam:CreateServiceLinkedRole",
-        "iam:GetInstanceProfile",
-        "iam:GetRole",
-        "iam:PassRole",
-        "iam:TagInstanceProfile",
-        "iam:TagRole",
-    ),
-)
-
-
-def access_template(tool_account_id: str, project_id: str) -> str:
+def access_template(tool_account_id: str, project_id: str, region: str) -> str:
     if tool_account_id == "123456789012":
         raise ValueError(
             "123456789012 is the local simulator, not a real AWS account. "
@@ -569,9 +760,12 @@ def access_template(tool_account_id: str, project_id: str) -> str:
         raise ValueError("The tool account id must be 12 digits.")
     if len(project_id) != 12 or any(char not in "0123456789abcdef" for char in project_id):
         raise ValueError("The project id is not valid.")
-    action_lines = "\n".join(f"                  - {action}" for group in ACCESS_ACTIONS for action in group)
+    if region not in REGION_NAMES:
+        raise ValueError("The region is not supported.")
+    document = {"Version": "2012-10-17", "Statement": _access_statements(region, sub=True)}
+    policy = textwrap.indent(json.dumps(document, indent=2), " " * 12)
     return f"""AWSTemplateFormatVersion: "2010-09-09"
-Description: Grants the migration tool access to create the landing zone in this account.
+Description: Grants the migration tool access to create the landing zone in this account, in {region} only.
 
 Parameters:
   ToolAccountId:
@@ -603,12 +797,7 @@ Resources:
       Policies:
         - PolicyName: MigrateAccess
           PolicyDocument:
-            Version: "2012-10-17"
-            Statement:
-              - Effect: Allow
-                Action:
-{action_lines}
-                Resource: "*"
+{policy}
 
 Outputs:
   RoleArn:

@@ -204,5 +204,67 @@ def build_plan(company: str, region: str, servers: list[dict], discovery_days: f
         "move_groups": move_groups,
         "dependencies": dependencies,
         "cost_estimate": _costs(region, planned),
+        "region_costs": [
+            {"region": name, "total_monthly_usd": _costs(name, planned)["total_monthly_usd"]}
+            for name in sorted(_REGION_FACTOR)
+        ],
         "blockers": blockers,
     }
+
+
+def build_waves(move_groups: list[dict], replicable: set[str]) -> list[dict]:
+    """One wave per move group, smallest first, so the first move has the least at stake.
+
+    Macs are left out because they cannot be copied. A group with no copyable servers gets no wave.
+    """
+    groups = []
+    for group in move_groups:
+        members = [host for host in group["servers"] if host in replicable]
+        if members:
+            groups.append({"name": group["name"], "servers": members})
+    groups.sort(key=lambda group: (len(group["servers"]), group["name"]))
+    return [
+        {
+            "id": f"wave-{index}",
+            "name": f"Wave {index}",
+            "groups": [group["name"]],
+            "servers": group["servers"],
+            "stage": "copying",
+            "job_ids": [],
+        }
+        for index, group in enumerate(groups, start=1)
+    ]
+
+
+def cross_wave_links(waves: list[dict], dependencies: list[dict]) -> list[dict]:
+    """Connections whose two servers sit in different waves. Those need a check after each move."""
+    where = {host: wave for wave in waves for host in wave["servers"]}
+    links = []
+    for edge in dependencies:
+        source = where.get(edge["source"])
+        target = where.get(edge["target"])
+        if source and target and source["id"] != target["id"]:
+            links.append(
+                {
+                    "source": edge["source"],
+                    "target": edge["target"],
+                    "port": edge["port"],
+                    "source_wave": source["name"],
+                    "target_wave": target["name"],
+                }
+            )
+    return links
+
+
+def move_server(waves: list[dict], host: str, to_wave_id: str) -> None:
+    """Move one server to another wave. Each wave keeps at least one server."""
+    source = next((wave for wave in waves if host in wave["servers"]), None)
+    target = next((wave for wave in waves if wave["id"] == to_wave_id), None)
+    if source is None or target is None:
+        raise ValueError("That server or wave is not in this plan.")
+    if source is target:
+        return
+    if len(source["servers"]) == 1:
+        raise ValueError(f"{source['name']} needs at least one server. Move another server into it instead.")
+    source["servers"].remove(host)
+    target["servers"] = sorted(target["servers"] + [host])
