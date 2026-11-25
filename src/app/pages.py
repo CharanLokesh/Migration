@@ -72,11 +72,20 @@ def e(value) -> str:
 
 
 def page(title: str, body: str, signed_in: bool = True) -> str:
-    logout = (
-        '<form method="post" action="/logout"><button class="ghost" type="submit">Sign out</button></form>'
-        if signed_in
-        else ""
-    )
+    if signed_in:
+        shell = f"""<div class="shell">
+<aside class="sidebar">
+  <a class="mark" href="/">Migrate</a>
+  <nav class="nav" aria-label="Main">
+    <a href="/">Migrations</a>
+    <a href="/#new">New migration</a>
+  </nav>
+  <form method="post" action="/logout" class="signout"><button class="ghost" type="submit">Sign out</button></form>
+</aside>
+<main>{body}</main>
+</div>"""
+    else:
+        shell = f'<header class="top"><a class="mark" href="/">Migrate</a></header><main>{body}</main>'
     return f"""<!doctype html>
 <html lang="en">
 <head>
@@ -88,8 +97,7 @@ def page(title: str, body: str, signed_in: bool = True) -> str:
   <link rel="stylesheet" href="/static/app.css">
 </head>
 <body>
-<header class="top"><a class="mark" href="/">Migrate</a>{logout}</header>
-<main>{body}</main>
+{shell}
 <script>
 document.querySelectorAll("[data-copy]").forEach(function (button) {{
   button.addEventListener("click", function () {{
@@ -131,43 +139,64 @@ def home_page(projects: list[dict], message: str = "") -> str:
     options = "".join(
         f'<option value="{e(code)}">{e(name)}</option>' for code, name in REGIONS
     )
+    finished = sum(1 for item in projects if item.get("stage") == "finished")
+    open_moves = sum(1 for item in projects if item.get("stage") not in {"finished"})
+    waiting = sum(1 for item in projects if item.get("stage") in {"created", "discovering"})
+    kpis = f"""
+    <div class="kpis">
+      <div class="kpi"><span>Migrations</span><strong>{len(projects)}</strong></div>
+      <div class="kpi"><span>In progress</span><strong>{open_moves}</strong></div>
+      <div class="kpi"><span>Waiting for servers</span><strong>{waiting}</strong></div>
+      <div class="kpi"><span>Finished</span><strong>{finished}</strong></div>
+    </div>"""
     if projects:
-        items = "".join(
-            f"""<a class="migration" href="/projects/{e(item['project_id'])}">
-              <div><strong>{e(item['company'])}</strong><span>{e(item['name'])} · {e(REGION_NAMES.get(item['region'], item['region']))}</span></div>
-              <span class="chip">{e(STAGE_LABEL.get(item['stage'], item['stage']))}</span>
-            </a>"""
+        rows = "".join(
+            f"""<tr>
+              <td><a href="/projects/{e(item['project_id'])}">{e(item['company'])}</a></td>
+              <td>{e(item['name'])}</td>
+              <td>{e(REGION_NAMES.get(item['region'], item['region']))}</td>
+              <td><span class="chip">{e(STAGE_LABEL.get(item['stage'], item['stage']))}</span></td>
+            </tr>"""
             for item in projects
         )
-        listing = f'<div class="migrations">{items}</div>'
+        listing = f"""<div class="table-wrap"><table>
+          <thead><tr><th>Client</th><th>Migration</th><th>Region</th><th>Stage</th></tr></thead>
+          <tbody>{rows}</tbody></table></div>"""
     else:
-        listing = '<div class="empty">When you start a migration, it will wait here until the move is finished.</div>'
+        listing = '<div class="empty">No migrations yet. Start one with the form on the right.</div>'
     body = f"""
-    <section class="home">
-      <div class="lede">
-        <h1>Move their servers into their AWS account.</h1>
-        <p>One client, a handful of machines, and a plan you can read before anything is created.</p>
-        {listing}
+    <div class="page-head">
+      <div>
+        <p class="kicker">Dashboard</p>
+        <h1>Migrations</h1>
       </div>
-      <div class="panel">
+    </div>
+    {kpis}
+    <div class="home">
+      <section class="stage" aria-labelledby="list-title">
+        <h2 id="list-title">All migrations</h2>
+        <p class="help">Each migration moves one client's servers into their AWS account.</p>
+        {listing}
+      </section>
+      <section class="stage" id="new">
         <p class="kicker">New migration</p>
-        <h2>Who is moving?</h2>
-        <p class="help">Use the AWS account the new servers should live in.</p>
+        <h2>Start a migration</h2>
+        <p class="help">Use the client's AWS account, where the new servers will live.</p>
         {banner}
         <form method="post" action="/projects">
           <label for="company">Client</label>
           <input id="company" name="company" type="text" placeholder="Northwind" required>
-          <label for="name">Name for this move</label>
+          <label for="name">Migration name</label>
           <input id="name" name="name" type="text" placeholder="Production shop" required>
-          <label for="region">Where in AWS</label>
+          <label for="region">AWS region</label>
           <select id="region" name="region">{options}</select>
-          <label for="account_id">Their AWS account ID</label>
+          <label for="account_id">Client AWS account ID</label>
           <input id="account_id" name="account_id" type="text" inputmode="numeric" placeholder="123456789012" required>
           <div class="actions"><button class="primary" type="submit">Start migration</button></div>
         </form>
-      </div>
-    </section>"""
-    return page("Migrate", body)
+      </section>
+    </div>"""
+    return page("Migrations", body)
 
 
 def project_page(view: dict) -> str:
