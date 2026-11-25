@@ -21,6 +21,12 @@ from moto import mock_aws  # noqa: E402
 from app.service import dispatch  # noqa: E402
 
 
+CHECK_ALL = (
+    b"static_ip=yes&domain=yes&licences=yes&certificates=yes"
+    b"&connections=yes&network=yes&backups=yes&window=yes"
+)
+
+
 class FlowTests(unittest.TestCase):
     def setUp(self):
         self.mock = mock_aws()
@@ -107,6 +113,7 @@ class FlowTests(unittest.TestCase):
         self.assertNotIn("I have agreed to switch", page)
         self.assertIn("Discovery started today", page)
         with patch("app.service.gemini.troubleshoot", return_value="Check that the role trusts this tool."):
+            dispatch("POST", f"/projects/{project_id}/checklist", self._auth(), CHECK_ALL, "http")
             dispatch("POST", f"/projects/{project_id}/approve", self._auth(), b"", "http")
         _status, _headers, page = dispatch("GET", f"/projects/{project_id}", self._auth(), b"", "http")
         self.assertIn("Save the client", page)

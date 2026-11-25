@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
+import re
 import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
@@ -13,7 +15,7 @@ from pathlib import Path
 from app import aws_ops, gemini, store
 from app.aws_ops import AwsOpError
 from app.pages import access_template, home_page, login_page, policies, project_page, stylesheet
-from app.planner import MIN_DISCOVERY_DAYS, build_plan, build_waves, cross_wave_links, move_server
+from app.planner import CHECKLIST, MGN_REGIONS, MIN_DISCOVERY_DAYS, build_plan, build_waves, cross_wave_links, move_server
 
 AGENT_PATH = Path(__file__).resolve().parents[1] / "agent" / "discover.py"
 
@@ -90,7 +92,7 @@ def _create(body: bytes) -> tuple[int, dict, str]:
         return 200, {"content-type": "text/html; charset=utf-8"}, home_page(
             store.list_projects(), "Enter a client, a name, and a 12 digit AWS account ID."
         )
-    if region not in {"ap-south-1", "us-east-1", "us-west-2", "eu-west-1", "ap-southeast-1"}:
+    if region not in MGN_REGIONS:
         return 400, {"content-type": "text/plain; charset=utf-8"}, "Unsupported region"
     project_id = store.create_project(company, name, region, account_id)
     return _redirect(f"/projects/{project_id}")
@@ -124,6 +126,7 @@ def _show(project_id: str, headers: dict, scheme: str) -> tuple[int, dict, str]:
         "plan": plan,
         "network": network,
         "waves": json.loads(project.get("waves_json") or "[]"),
+        "setup": _setup(project),
         "cross_links": cross_wave_links(
             json.loads(project.get("waves_json") or "[]"), plan["dependencies"] if plan else []
         ),
@@ -150,6 +153,8 @@ def _act(project_id: str, action: str, body: bytes) -> tuple[int, dict, str]:
     handlers = {
         "role": _save_role,
         "plan": _build_plan,
+        "setup": _save_setup,
+        "checklist": _save_checklist,
         "approve": _approve,
         "refresh": _refresh,
     }
@@ -195,13 +200,71 @@ def _build_plan(project, _body: bytes) -> None:
     store.add_event(project["pk"], f"Plan saved for {plan['application']}. {len(plan['move_groups'])} waves ready.")
 
 
+def _setup(project) -> dict:
+    stored = json.loads(project.get("setup_json") or "{}")
+    return {
+        "network_mode": stored.get("network_mode", "new"),
+        "vpc_id": stored.get("vpc_id", ""),
+        "subnet_id": stored.get("subnet_id", ""),
+        "onprem_cidr": stored.get("onprem_cidr", ""),
+        "checklist": stored.get("checklist", {}),
+    }
+
+
+def _save_setup(project, body: bytes) -> None:
+    fields = _form(body)
+    setup = _setup(project)
+    mode = fields.get("network_mode", "new")
+    if mode not in {"new", "existing"}:
+        store.set_error(project["pk"], "Choose a network option.")
+        return
+    setup["network_mode"] = mode
+    if mode == "existing":
+        vpc_id = fields.get("vpc_id", "").strip()
+        subnet_id = fields.get("subnet_id", "").strip()
+        onprem = fields.get("onprem_cidr", "").strip()
+        if not re.fullmatch(r"vpc-[0-9a-f]{8,17}", vpc_id):
+            store.set_error(project["pk"], "The VPC ID looks wrong. It starts with vpc- and is in the client account.")
+            return
+        if not re.fullmatch(r"subnet-[0-9a-f]{8,17}", subnet_id):
+            store.set_error(project["pk"], "The subnet ID looks wrong. It starts with subnet-.")
+            return
+        try:
+            ipaddress.ip_network(onprem, strict=False)
+        except ValueError:
+            store.set_error(project["pk"], "The on-premises network must be a CIDR such as 10.20.0.0/16.")
+            return
+        setup.update(vpc_id=vpc_id, subnet_id=subnet_id, onprem_cidr=onprem)
+    store.save_setup(project["pk"], setup)
+    store.add_event(project["pk"], f"Network option saved: {'existing VPC' if mode == 'existing' else 'new VPC'}.")
+    store.set_error(project["pk"], "")
+
+
+def _save_checklist(project, body: bytes) -> None:
+    fields = _form(body)
+    setup = _setup(project)
+    setup["checklist"] = {key: fields.get(key) == "yes" for key, _text in CHECKLIST}
+    store.save_setup(project["pk"], setup)
+    done = sum(1 for value in setup["checklist"].values() if value)
+    store.add_event(project["pk"], f"Checklist saved, {done} of {len(CHECKLIST)} items confirmed.")
+    store.set_error(project["pk"], "")
+
+
 def _approve(project, _body: bytes) -> None:
     if project["stage"] != "plan_ready" or not project.get("plan_json"):
         store.set_error(project["pk"], "Build a plan before creating the network.")
         return
+    setup = _setup(project)
+    if setup["network_mode"] == "existing" and not (setup["vpc_id"] and setup["subnet_id"] and setup["onprem_cidr"]):
+        store.set_error(project["pk"], "Enter the VPC, subnet, and on-premises network before creating the network.")
+        return
+    missing = [text for key, text in CHECKLIST if not setup["checklist"].get(key)]
+    if missing:
+        store.set_error(project["pk"], f"Confirm every checklist item first. {len(missing)} still open.")
+        return
     plan = json.loads(project["plan_json"])
     try:
-        network = aws_ops.ensure_network(project, plan)
+        network = aws_ops.ensure_network(project, plan, setup)
         store.save_network(project["pk"], json.dumps(network))
         aws_ops.prepare_replication(project, network)
     except AwsOpError as exc:

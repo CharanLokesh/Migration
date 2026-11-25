@@ -65,7 +65,10 @@ def _client_error(exc: Exception) -> AwsOpError:
     return AwsOpError(str(exc))
 
 
-def ensure_network(project, plan: dict) -> dict:
+def ensure_network(project, plan: dict, setup: dict | None = None) -> dict:
+    setup = setup or {}
+    if setup.get("network_mode") == "existing":
+        return _existing_network(project, plan, setup)
     session = _session(project)
     ec2 = session.client("ec2")
     tag = project["pk"]
@@ -81,6 +84,7 @@ def ensure_network(project, plan: dict) -> dict:
                 ]
             )
             return {
+                "mode": "new",
                 "vpc_id": vpc_id,
                 "subnet_id": subnets["Subnets"][0]["SubnetId"],
                 "security_group_id": groups["SecurityGroups"][0]["GroupId"],
@@ -116,9 +120,57 @@ def ensure_network(project, plan: dict) -> dict:
                 ToPort=int(port),
                 CidrIp="0.0.0.0/0",
             )
-        return {"vpc_id": vpc_id, "subnet_id": subnet_id, "security_group_id": group_id}
+        return {"mode": "new", "vpc_id": vpc_id, "subnet_id": subnet_id, "security_group_id": group_id}
     except (ClientError, BotoCoreError) as exc:
         raise _client_error(exc) from exc
+
+
+def _existing_network(project, plan: dict, setup: dict) -> dict:
+    """Use the client's own VPC and subnet. Nothing new is routed to the internet; the app ports open only to the on-premises network."""
+    vpc_id = setup.get("vpc_id") or ""
+    subnet_id = setup.get("subnet_id") or ""
+    onprem = setup.get("onprem_cidr") or ""
+    if not (vpc_id and subnet_id and onprem):
+        raise AwsOpError("Enter the VPC, the subnet, and the on-premises network before creating the network.")
+    ec2 = _session(project).client("ec2")
+    try:
+        subnet = ec2.describe_subnets(SubnetIds=[subnet_id])["Subnets"][0]
+        if subnet["VpcId"] != vpc_id:
+            raise AwsOpError(f"Subnet {subnet_id} is in {subnet['VpcId']}, not in {vpc_id}.")
+        groups = ec2.describe_security_groups(
+            Filters=[
+                {"Name": "vpc-id", "Values": [vpc_id]},
+                {"Name": "group-name", "Values": ["migrate-app"]},
+            ]
+        )["SecurityGroups"]
+        if groups:
+            group_id = groups[0]["GroupId"]
+        else:
+            group_id = ec2.create_security_group(
+                GroupName="migrate-app",
+                Description="Application ports for migrated servers, open to the on-premises network only",
+                VpcId=vpc_id,
+            )["GroupId"]
+        for port in plan["app_ports"]:
+            try:
+                ec2.authorize_security_group_ingress(
+                    GroupId=group_id,
+                    IpProtocol="tcp",
+                    FromPort=int(port),
+                    ToPort=int(port),
+                    CidrIp=onprem,
+                )
+            except ClientError as exc:
+                if exc.response["Error"]["Code"] != "InvalidPermission.Duplicate":
+                    raise
+    except (ClientError, BotoCoreError) as exc:
+        raise _client_error(exc) from exc
+    return {
+        "mode": "existing",
+        "vpc_id": vpc_id,
+        "subnet_id": subnet_id,
+        "security_group_id": group_id,
+    }
 
 
 def _trust(principal: str, actions: list[str] | str, condition: dict | None = None) -> str:
@@ -222,6 +274,9 @@ def _ensure_launch_template(mgn) -> None:
 def prepare_replication(project, network: dict) -> None:
     session = _session(project)
     mgn = session.client("mgn")
+    private = network.get("mode") == "existing"
+    routing = "PRIVATE_IP" if private else "PUBLIC_IP"
+    public_ip = not private
     try:
         _ensure_mgn_roles(session, project["account_id"])
         try:
@@ -235,8 +290,8 @@ def prepare_replication(project, network: dict) -> None:
             mgn.create_replication_configuration_template(
                 associateDefaultSecurityGroup=True,
                 bandwidthThrottling=0,
-                createPublicIP=True,
-                dataPlaneRouting="PUBLIC_IP",
+                createPublicIP=public_ip,
+                dataPlaneRouting=routing,
                 defaultLargeStagingDiskType="GP3",
                 ebsEncryption="DEFAULT",
                 replicationServerInstanceType="t3.small",
@@ -251,8 +306,8 @@ def prepare_replication(project, network: dict) -> None:
                 replicationConfigurationTemplateID=current["replicationConfigurationTemplateID"],
                 associateDefaultSecurityGroup=current.get("associateDefaultSecurityGroup", True),
                 bandwidthThrottling=current.get("bandwidthThrottling", 0),
-                createPublicIP=True,
-                dataPlaneRouting="PUBLIC_IP",
+                createPublicIP=public_ip,
+                dataPlaneRouting=routing,
                 defaultLargeStagingDiskType=current.get("defaultLargeStagingDiskType", "GP3"),
                 ebsEncryption=current.get("ebsEncryption", "DEFAULT"),
                 replicationServerInstanceType=current.get("replicationServerInstanceType", "t3.small"),

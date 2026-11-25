@@ -131,6 +131,10 @@ def save_plan(project_id: str, plan_json: str) -> None:
         )
 
 
+def save_setup(project_id: str, setup: dict) -> None:
+    _update_meta(project_id, {"setup_json": json.dumps(setup)})
+
+
 def save_waves(project_id: str, waves: list[dict]) -> None:
     _update_meta(project_id, {"waves_json": json.dumps(waves)})
 
