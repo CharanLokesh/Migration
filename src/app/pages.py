@@ -11,6 +11,8 @@ import json
 import textwrap
 from pathlib import Path
 
+from app.planner import MGN_REGIONS
+
 CSS = Path(__file__).parent / "static" / "app.css"
 
 # Stages from the older one-test-for-everything flow are still shown as waves, so old projects keep working.
@@ -57,12 +59,19 @@ WAVE_RUNBOOK = {
     "rolled_back": "Recorded as rolled back. The source servers are the live service. Decide with the client what happens next.",
 }
 
+REGION_CITY = {
+    "af-south-1": "Cape Town", "ap-east-1": "Hong Kong", "ap-northeast-1": "Tokyo", "ap-northeast-2": "Seoul",
+    "ap-northeast-3": "Osaka", "ap-south-1": "Mumbai", "ap-south-2": "Hyderabad", "ap-southeast-1": "Singapore",
+    "ap-southeast-2": "Sydney", "ap-southeast-3": "Jakarta", "ap-southeast-4": "Melbourne",
+    "ca-central-1": "Canada Central", "ca-west-1": "Calgary", "eu-central-1": "Frankfurt", "eu-central-2": "Zurich",
+    "eu-north-1": "Stockholm", "eu-south-1": "Milan", "eu-south-2": "Spain", "eu-west-1": "Ireland",
+    "eu-west-2": "London", "eu-west-3": "Paris", "il-central-1": "Tel Aviv", "me-central-1": "UAE",
+    "me-south-1": "Bahrain", "mx-central-1": "Mexico", "sa-east-1": "São Paulo", "us-east-1": "N. Virginia",
+    "us-east-2": "Ohio", "us-west-1": "N. California", "us-west-2": "Oregon",
+}
 REGIONS = [
-    ("ap-south-1", "Mumbai"),
-    ("us-east-1", "N. Virginia"),
-    ("us-west-2", "Oregon"),
-    ("eu-west-1", "Ireland"),
-    ("ap-southeast-1", "Singapore"),
+    (code, f"{REGION_CITY[code]} ({code})" if code in REGION_CITY else code)
+    for code in MGN_REGIONS
 ]
 REGION_NAMES = dict(REGIONS)
 
@@ -575,6 +584,13 @@ def _spend(plan: dict) -> str:
         "</tr>"
         for row in estimate.get("servers") or []
     )
+    if estimate.get("total_monthly_usd") is None:
+        return f"""
+    <h3>Estimated monthly AWS spend</h3>
+    <div class="spend">
+      <p class="total">Not available for this region</p>
+      <p class="help">{e(estimate.get('note') or '')} Choose a priced region to see an estimate.</p>
+    </div>"""
     return f"""
     <h3>Estimated monthly AWS spend</h3>
     <div class="spend">

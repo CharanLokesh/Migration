@@ -13,7 +13,7 @@ from pathlib import Path
 from app import aws_ops, gemini, store
 from app.aws_ops import AwsOpError
 from app.pages import access_template, home_page, login_page, policies, project_page, stylesheet
-from app.planner import MIN_DISCOVERY_DAYS, build_plan, build_waves, cross_wave_links, move_server
+from app.planner import MGN_REGIONS, MIN_DISCOVERY_DAYS, build_plan, build_waves, cross_wave_links, move_server
 
 AGENT_PATH = Path(__file__).resolve().parents[1] / "agent" / "discover.py"
 
@@ -90,7 +90,7 @@ def _create(body: bytes) -> tuple[int, dict, str]:
         return 200, {"content-type": "text/html; charset=utf-8"}, home_page(
             store.list_projects(), "Enter a client, a name, and a 12 digit AWS account ID."
         )
-    if region not in {"ap-south-1", "us-east-1", "us-west-2", "eu-west-1", "ap-southeast-1"}:
+    if region not in MGN_REGIONS:
         return 400, {"content-type": "text/plain; charset=utf-8"}, "Unsupported region"
     project_id = store.create_project(company, name, region, account_id)
     return _redirect(f"/projects/{project_id}")

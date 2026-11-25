@@ -406,3 +406,51 @@ class PlanRegionCostTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RegionTests(unittest.TestCase):
+    def test_picker_offers_every_mgn_region(self):
+        from app.pages import REGIONS
+        from app.planner import MGN_REGIONS
+
+        self.assertEqual(len(MGN_REGIONS), 34)
+        self.assertEqual([code for code, _name in REGIONS], list(MGN_REGIONS))
+
+    def test_unpriced_region_has_no_estimate_and_priced_region_does(self):
+        from app.pages import project_page
+        from app.planner import build_plan, is_priced
+
+        self.assertTrue(is_priced("ap-south-1"))
+        self.assertFalse(is_priced("af-south-1"))
+        servers = [{"hostname": "app-01", "cpu": 2, "ram_mb": 4096, "disk_gb": 40, "ports": [443], "cpu_peak": 3}]
+        plan = build_plan("Northwind", "af-south-1", servers, 0)
+        self.assertIsNone(plan["cost_estimate"]["total_monthly_usd"])
+        view = {
+            "project": {"pk": "abcdef012345", "company": "N", "name": "S", "account_id": "210987654321", "region": "af-south-1", "stage": "plan_ready"},
+            "servers": servers, "events": [], "plan": plan, "network": None, "account": "210987654321",
+            "trust": "{}", "permissions": "{}", "agent_command": "", "replication_commands": [],
+            "localhost": False, "day_note": "", "sizing_hint": "", "waves": [], "cross_links": [],
+        }
+        page = project_page(view)
+        self.assertIn("Not available for this region", page)
+        self.assertNotIn("a month</p>", page)
+
+    def test_create_accepts_a_listed_region_and_refuses_others(self):
+        from unittest.mock import patch
+
+        with mock_aws():
+            boto3.client("dynamodb", region_name="ap-south-1").create_table(
+                TableName="migrate",
+                AttributeDefinitions=[{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "sk", "AttributeType": "S"}],
+                KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "sk", "KeyType": "RANGE"}],
+                BillingMode="PAY_PER_REQUEST",
+            )
+            _s, headers, _b = dispatch("POST", "/login", {}, b"password=dev", "http")
+            cookie = headers["set-cookie"].split(";", 1)[0]
+            auth = {"cookie": cookie, "host": "127.0.0.1:8000"}
+            status, _h, _b = dispatch("POST", "/projects", auth,
+                b"company=A&name=B&region=af-south-1&account_id=123456789012", "http")
+            self.assertEqual(status, 303)
+            status, _h, body = dispatch("POST", "/projects", auth,
+                b"company=A&name=B&region=mars-1&account_id=123456789012", "http")
+            self.assertEqual(status, 400)
