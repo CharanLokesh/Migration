@@ -370,3 +370,72 @@ details pre { margin-top: 8px; }
   .command { flex-direction: column; }
   .command button { align-self: stretch; }
 }
+
+/* Application shell: sidebar on desktop, top bar on phones */
+.shell { display: grid; grid-template-columns: 232px minmax(0, 1fr); min-height: 100vh; }
+.sidebar {
+  background: #0f172a;
+  color: #cbd5e1;
+  padding: 20px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  position: sticky;
+  top: 0;
+  height: 100vh;
+}
+.sidebar .mark { color: #fff; padding: 0 8px; }
+.sidebar .mark::before { background: linear-gradient(135deg, #2dd4bf, #14b8a6); }
+.nav { display: flex; flex-direction: column; gap: 2px; }
+.nav a {
+  color: #cbd5e1;
+  text-decoration: none;
+  padding: 8px 10px;
+  border-radius: 6px;
+  font-size: 14px;
+  font-weight: 500;
+}
+.nav a:hover, .nav a[aria-current="page"] { background: #1e293b; color: #fff; }
+.signout { margin-top: auto; }
+.sidebar .ghost { color: #94a3b8; }
+.sidebar .ghost:hover { color: #fff; background: #1e293b; }
+.shell main { width: 100%; max-width: 1120px; margin: 0 auto; padding: 28px 32px 64px; }
+
+.page-head { display: flex; justify-content: space-between; align-items: flex-end; margin-bottom: 16px; }
+.page-head h1 { font-size: 24px; font-weight: 700; letter-spacing: -0.02em; margin: 0; }
+
+.kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 16px; }
+.kpi {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 14px 16px;
+  box-shadow: var(--shadow);
+}
+.kpi span { display: block; color: var(--muted); font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; }
+.kpi strong { display: block; font-size: 26px; font-weight: 700; letter-spacing: -0.02em; margin-top: 4px; }
+
+.home { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr); gap: 16px; align-items: start; }
+.home h2 { margin-bottom: 4px; }
+.home .table-wrap { margin-top: 14px; }
+
+.gate { min-height: 100vh; }
+.top { position: static; }
+
+@media (max-width: 900px) {
+  .shell { grid-template-columns: 1fr; }
+  .sidebar {
+    position: static;
+    height: auto;
+    flex-direction: row;
+    align-items: center;
+    flex-wrap: wrap;
+    padding: 12px 14px;
+    gap: 12px;
+  }
+  .nav { flex-direction: row; gap: 4px; }
+  .signout { margin-top: 0; margin-left: auto; }
+  .shell main { padding: 18px 14px 48px; }
+  .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .home { grid-template-columns: 1fr; }
+}
