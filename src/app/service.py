@@ -377,6 +377,12 @@ def _wave(project_id: str, wave_id: str, step: str, body: bytes) -> tuple[int, d
     if wave["stage"] != before:
         store.set_error(project_id, f"{name} is not ready for this step.")
         return _redirect(where)
+    if step == "accept":
+        try:
+            aws_ops.require_ready_for_cutover(project, wave["servers"])
+        except AwsOpError as exc:
+            store.set_error(project_id, f"{name} cannot be accepted yet. {exc}")
+            return _redirect(where)
     if step in {"switch", "finish"} and _form(body).get("confirm") != "yes":
         store.set_error(project_id, "Tick the confirmation box first.")
         return _redirect(where)

@@ -508,6 +508,23 @@ def _ready_sources(project, hostnames) -> list[dict]:
     return matched
 
 
+def require_ready_for_cutover(project, hostnames: list[str]) -> None:
+    """MGN only starts a cutover when the test is finished (lifecycle READY_FOR_CUTOVER).
+
+    The test is finished in the MGN console. This tool cannot do it through the API, so it says so.
+    """
+    matched, missing = _find_sources(project, hostnames)
+    if missing:
+        raise _not_registered(missing)
+    waiting = [item for item in matched if item["lifecycle_state"] != "READY_FOR_CUTOVER"]
+    if waiting:
+        names = ", ".join(f"{item['hostname']} ({item['lifecycle_state'] or 'no state'})" for item in waiting)
+        raise AwsOpError(
+            f"MGN has not finished the test yet: {names}. In the MGN console, open each server and finish its "
+            "test so it shows Ready for cutover. Then come back here and continue."
+        )
+
+
 def _apply_instance_types(project, plan: dict, matched: list[dict]) -> None:
     session = _session(project)
     mgn = session.client("mgn")
@@ -553,6 +570,7 @@ def start_test(project, plan: dict, hostnames: list[str], wave_id: str) -> str:
 
 def start_cutover(project, hostnames: list[str], wave_id: str) -> str:
     matched = _ready_sources(project, hostnames)
+    require_ready_for_cutover(project, hostnames)
     try:
         job = _session(project).client("mgn").start_cutover(
             sourceServerIDs=[item["source_id"] for item in matched],

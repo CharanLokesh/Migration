@@ -226,6 +226,7 @@ class WaveFlowTests(unittest.TestCase):
         self.mgn.start_cutover.return_value = {"job": {"jobID": "c-1"}}
         self.sources = {}
         self.tested = set()
+        self.lifecycle = {}
         self.mgn.describe_jobs.return_value = {"items": [{"status": "COMPLETED"}]}
         self.mgn.mark_as_archived.return_value = {}
         self.patches = [
@@ -255,7 +256,7 @@ class WaveFlowTests(unittest.TestCase):
                 "sourceProperties": {"identificationHints": {"hostname": host}},
                 "dataReplicationInfo": {"dataReplicationState": state},
                 "lifeCycle": {
-                    "state": "TESTING" if host in self.tested else "READY_FOR_TEST",
+                    "state": self.lifecycle.get(host, "TESTING" if host in self.tested else "READY_FOR_TEST"),
                     "lastTest": {"initiated": {"apiCallDateTime": "2026-11-25T10:00:00Z"}} if host in self.tested else {},
                 },
             }
@@ -309,6 +310,10 @@ class WaveFlowTests(unittest.TestCase):
         self.assertEqual(self._wave("db-01")["stage"], "testing")
 
         self._post(f"/projects/{self.project_id}/waves/wave-1/accept")
+        self.assertEqual(self._wave("db-01")["stage"], "testing")
+        self.assertIn("MGN has not finished the test yet", self._page())
+        self.lifecycle = {"db-01": "READY_FOR_CUTOVER", "web-01": "READY_FOR_CUTOVER"}
+        self._post(f"/projects/{self.project_id}/waves/wave-1/accept")
         self._post(f"/projects/{self.project_id}/waves/wave-1/switch")
         self.assertEqual(self._wave("db-01")["stage"], "ready")
         self.assertIn("Tick the confirmation box first.", self._page())
@@ -325,6 +330,7 @@ class WaveFlowTests(unittest.TestCase):
 
     def test_finishing_every_wave_finishes_the_project(self):
         self.sources = {"db-01": "CONTINUOUS", "web-01": "CONTINUOUS"}
+        self.lifecycle = {"db-01": "READY_FOR_CUTOVER", "web-01": "READY_FOR_CUTOVER"}
         for wave_id in ("wave-1", "wave-2"):
             for step, body in (("test", b""), ("accept", b""), ("switch", b"confirm=yes"), ("finish", b"confirm=yes")):
                 self._post(f"/projects/{self.project_id}/waves/{wave_id}/{step}", body)
@@ -333,6 +339,7 @@ class WaveFlowTests(unittest.TestCase):
 
     def test_rollback_keeps_the_project_open_and_skips_mgn(self):
         self.sources = {"db-01": "CONTINUOUS", "web-01": "CONTINUOUS"}
+        self.lifecycle = {"db-01": "READY_FOR_CUTOVER", "web-01": "READY_FOR_CUTOVER"}
         for step, body in (("test", b""), ("accept", b""), ("switch", b"confirm=yes"), ("rollback", b"")):
             self._post(f"/projects/{self.project_id}/waves/wave-1/{step}", body)
         self.assertEqual(self._wave("db-01")["stage"], "rolled_back")
@@ -355,6 +362,7 @@ class WaveFlowTests(unittest.TestCase):
     def test_test_check_reports_mgn_state_and_job(self):
         self.sources = {"db-01": "CONTINUOUS", "web-01": "CONTINUOUS"}
         self.tested = {"db-01"}
+        self.lifecycle = {"db-01": "TESTING"}
         self._post(f"/projects/{self.project_id}/waves/wave-1/test")
         self._post(f"/projects/{self.project_id}/waves/wave-1/check")
         check = self._wave("db-01")["test_check"]
@@ -373,6 +381,7 @@ class WaveFlowTests(unittest.TestCase):
 
     def test_archive_only_after_finish_and_with_confirmation(self):
         self.sources = {"db-01": "CONTINUOUS", "web-01": "CONTINUOUS"}
+        self.lifecycle = {"db-01": "READY_FOR_CUTOVER", "web-01": "READY_FOR_CUTOVER"}
         self._post(f"/projects/{self.project_id}/waves/wave-1/archive", b"confirm=yes")
         self.mgn.mark_as_archived.assert_not_called()
         self.assertIn("can be archived only after it is finished", self._page())
@@ -441,8 +450,6 @@ class RegionTests(unittest.TestCase):
         self.assertNotIn("a month</p>", page)
 
     def test_create_accepts_a_listed_region_and_refuses_others(self):
-        from unittest.mock import patch
-
         with mock_aws():
             boto3.client("dynamodb", region_name="ap-south-1").create_table(
                 TableName="migrate",
@@ -552,3 +559,38 @@ class LiftAndShiftTests(unittest.TestCase):
         kwargs = mgn.create_replication_configuration_template.call_args.kwargs
         self.assertEqual(kwargs["dataPlaneRouting"], "PRIVATE_IP")
         self.assertFalse(kwargs["createPublicIP"])
+
+
+class MgnTestStateTests(unittest.TestCase):
+    def test_cutover_refused_while_mgn_test_is_running(self):
+        from unittest.mock import MagicMock, patch
+
+        session = MagicMock()
+        sources = [{
+            "sourceServerID": "s-ubuntu",
+            "sourceProperties": {"identificationHints": {"hostname": "ubuntu"}},
+            "dataReplicationInfo": {"dataReplicationState": "CONTINUOUS"},
+            "lifeCycle": {"state": "TESTING"},
+        }]
+        project = {"pk": PROJECT_ID, "role_arn": "arn:aws:iam::210987654321:role/x", "region": "us-east-1"}
+        with patch("app.aws_ops._sources", return_value=sources), patch("app.aws_ops._session", return_value=session):
+            with self.assertRaises(AwsOpError) as caught:
+                aws_ops.start_cutover(project, ["ubuntu"], "wave-1")
+        self.assertIn("MGN has not finished the test yet: ubuntu (TESTING)", str(caught.exception))
+        session.client.return_value.start_cutover.assert_not_called()
+
+    def test_cutover_starts_when_mgn_test_is_finished(self):
+        from unittest.mock import MagicMock, patch
+
+        session = MagicMock()
+        session.client.return_value.start_cutover.return_value = {"job": {"jobID": "cut-1"}}
+        sources = [{
+            "sourceServerID": "s-ubuntu",
+            "sourceProperties": {"identificationHints": {"hostname": "ubuntu"}},
+            "dataReplicationInfo": {"dataReplicationState": "CONTINUOUS"},
+            "lifeCycle": {"state": "READY_FOR_CUTOVER"},
+        }]
+        project = {"pk": PROJECT_ID, "role_arn": "arn:aws:iam::210987654321:role/x", "region": "us-east-1"}
+        with patch("app.aws_ops._sources", return_value=sources), patch("app.aws_ops._session", return_value=session):
+            job = aws_ops.start_cutover(project, ["ubuntu"], "wave-1")
+        self.assertEqual(job, "cut-1")
