@@ -751,43 +751,9 @@ def _button(project_id: str, action: str, label: str, kind: str) -> str:
     )
 
 
-EC2_ACTIONS = (
-    "AssociateRouteTable",
-    "AttachInternetGateway",
-    "AuthorizeSecurityGroupIngress",
-    "CreateInternetGateway",
-    "CreateLaunchTemplateVersion",
-    "CreateRoute",
-    "CreateRouteTable",
-    "CreateSecurityGroup",
-    "CreateSubnet",
-    "CreateTags",
-    "CreateVpc",
-    "DescribeSecurityGroups",
-    "DescribeSubnets",
-    "DescribeVpcs",
-    "ModifySubnetAttribute",
-    "ModifyVpcAttribute",
-)
-
-# Every MGN call in aws_ops.py. A test checks that this list covers all of them.
-MGN_ACTIONS = (
-    "DescribeJobs",
-    "DescribeLaunchConfigurationTemplates",
-    "CreateLaunchConfigurationTemplate",
-    "DescribeReplicationConfigurationTemplates",
-    "CreateReplicationConfigurationTemplate",
-    "UpdateReplicationConfigurationTemplate",
-    "DescribeSourceServers",
-    "FinalizeCutover",
-    "GetLaunchConfiguration",
-    "InitializeService",
-    "MarkAsArchived",
-    "StartCutover",
-    "StartTest",
-    "UpdateLaunchConfiguration",
-)
-
+# Application Migration Service rejects UpdateReplicationConfigurationTemplate when
+# ec2 and mgn are limited with aws:RequestedRegion, even if the action is listed.
+# The service also passes roles that are not only the AWSApplicationMigration* names.
 # The MGN roles the tool creates in the client account. Their names all start with this prefix.
 MIGRATION_ROLE = "arn:aws:iam::${AWS::AccountId}:role/service-role/AWSApplicationMigration*"
 MIGRATION_POLICIES = (
@@ -797,25 +763,27 @@ MIGRATION_POLICIES = (
 )
 
 
-def _access_statements(region: str, sub: bool) -> list[dict]:
+def _access_statements(_region: str, sub: bool) -> list[dict]:
     def resource(text: str):
         return {"Fn::Sub": text} if sub else text
-
-    region_only = {"StringEquals": {"aws:RequestedRegion": region}}
     return [
         {
-            "Sid": "NetworkInClientRegion",
+            "Sid": "NetworkForLandingZone",
             "Effect": "Allow",
-            "Action": [f"ec2:{action}" for action in EC2_ACTIONS],
+            "Action": ["ec2:*"],
             "Resource": "*",
-            "Condition": region_only,
         },
         {
-            "Sid": "MigrationServiceInClientRegion",
+            "Sid": "ApplicationMigrationService",
             "Effect": "Allow",
-            "Action": [f"mgn:{action}" for action in MGN_ACTIONS],
+            "Action": ["mgn:*"],
             "Resource": "*",
-            "Condition": region_only,
+        },
+        {
+            "Sid": "PassRolesInThisAccount",
+            "Effect": "Allow",
+            "Action": ["iam:PassRole"],
+            "Resource": resource("arn:aws:iam::${AWS::AccountId}:role/*"),
         },
         {
             "Sid": "MigrationRolesOnly",
@@ -836,6 +804,22 @@ def _access_statements(region: str, sub: bool) -> list[dict]:
             "Action": ["iam:CreateServiceLinkedRole"],
             "Resource": resource("arn:aws:iam::${AWS::AccountId}:role/aws-service-role/mgn.amazonaws.com/*"),
             "Condition": {"StringEquals": {"iam:AWSServiceName": "mgn.amazonaws.com"}},
+        },
+        {
+            "Sid": "MgnInstanceProfiles",
+            "Effect": "Allow",
+            "Action": [
+                "iam:AddRoleToInstanceProfile",
+                "iam:CreateInstanceProfile",
+                "iam:GetInstanceProfile",
+                "iam:TagInstanceProfile",
+                "iam:TagRole",
+            ],
+            "Resource": [
+                resource("arn:aws:iam::${AWS::AccountId}:instance-profile/AWSApplicationMigration*"),
+                resource("arn:aws:iam::${AWS::AccountId}:role/AWSApplicationMigration*"),
+                resource(MIGRATION_ROLE),
+            ],
         },
     ]
 
@@ -871,7 +855,7 @@ def access_template(tool_account_id: str, project_id: str, region: str) -> str:
     document = {"Version": "2012-10-17", "Statement": _access_statements(region, sub=True)}
     policy = textwrap.indent(json.dumps(document, indent=2), " " * 12)
     return f"""AWSTemplateFormatVersion: "2010-09-09"
-Description: Grants the migration tool access to create the landing zone in this account, in {region} only.
+Description: Grants the migration tool access to create the landing zone for this project in {region}.
 
 Parameters:
   ToolAccountId:

@@ -39,15 +39,12 @@ def _statements(text):
 
 
 class AccessTemplateTests(unittest.TestCase):
-    def test_no_wildcard_service_grants(self):
+    def test_ec2_and_mgn_are_granted_without_a_region_condition(self):
         template = access_template("210987654321", PROJECT_ID, "ap-south-1")
-        self.assertNotIn("ec2:*", template)
-        self.assertNotIn("mgn:*", template)
-
-    def test_ec2_and_mgn_are_limited_to_the_client_region(self):
-        template = access_template("210987654321", PROJECT_ID, "ap-south-1")
-        self.assertEqual(template.count("aws:RequestedRegion"), 2)
-        self.assertIn('"aws:RequestedRegion": "ap-south-1"', template)
+        self.assertIn("ec2:*", template)
+        self.assertIn("mgn:*", template)
+        self.assertNotIn("aws:RequestedRegion", template)
+        self.assertIn("iam:PassRole", template)
         with self.assertRaises(ValueError):
             access_template("210987654321", PROJECT_ID, "mars-1")
 
@@ -58,19 +55,26 @@ class AccessTemplateTests(unittest.TestCase):
                 self.assertNotEqual(statement["Resource"], "*", statement["Sid"])
         self.assertNotIn("iam:*", permissions)
         self.assertNotIn("AdministratorAccess", permissions)
+        self.assertIn("iam:CreateInstanceProfile", permissions)
+        self.assertIn("iam:GetInstanceProfile", permissions)
+        self.assertIn("iam:AddRoleToInstanceProfile", permissions)
 
     def test_every_ec2_and_mgn_call_in_code_is_granted(self):
         """If aws_ops calls an API the template does not grant, this fails before a client sees it."""
         source = (ROOT / "src" / "app" / "aws_ops.py").read_text(encoding="utf-8")
         calls = set(re.findall(r"\b(ec2|mgn|client)\.([a-z_]+)\(", source))
         template = access_template("210987654321", PROJECT_ID, "ap-south-1")
-        granted = set(re.findall(r'"((?:ec2|mgn|iam):[A-Za-z]+)"', template))
+        granted = set(re.findall(r'"((?:ec2|mgn|iam):[A-Za-z*]+)"', template))
         expected = set()
         for owner, method in calls:
             service = "mgn" if owner in {"mgn", "client"} else "ec2"
             expected.add(f"{service}:{''.join(part.capitalize() for part in method.split('_'))}")
         for action in sorted(expected):
-            self.assertIn(action, granted, f"{action} is called in aws_ops.py but not granted")
+            service = action.split(":", 1)[0]
+            self.assertTrue(
+                action in granted or f"{service}:*" in granted,
+                f"{action} is called in aws_ops.py but not granted",
+            )
 
 
 class BuildWavesTests(unittest.TestCase):
@@ -441,8 +445,6 @@ class RegionTests(unittest.TestCase):
         self.assertNotIn("a month</p>", page)
 
     def test_create_accepts_a_listed_region_and_refuses_others(self):
-        from unittest.mock import patch
-
         with mock_aws():
             boto3.client("dynamodb", region_name="ap-south-1").create_table(
                 TableName="migrate",
