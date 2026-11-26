@@ -45,7 +45,10 @@ WAVE_LABEL = {
 # What to do at each wave stage. Shown on the wave card so the person runs the cutover, not just the button.
 WAVE_RUNBOOK = {
     "copying": "Wait until every server in this wave shows Continuous replication. Agree the test window with the client.",
-    "testing": "Sign in to the test copies, open the application, and check the data. The original servers are still live. Accept only when the test passes.",
+    "testing": (
+        "The test copies are running. Finish the test in the MGN console first, then check MGN here. "
+        "Sign in to the test copies and check the application and its data before you accept."
+    ),
     "ready": (
         "Before you switch: lower the DNS TTL for the application names at least a day ahead, back up the source "
         "servers, and confirm the client's change window. Switching launches the production copies. It does not move DNS."
@@ -527,8 +530,8 @@ def _wave_actions(project_id: str, wave: dict) -> str:
     if stage == "copying":
         return _wave_form(project_id, wave_id, "test", "Launch a test", "primary")
     if stage == "testing":
-        return (
-            _wave_form(project_id, wave_id, "check", "Check the test in MGN", "quiet")
+        return _mgn_test_step(project_id, wave_id) + (
+            _wave_form(project_id, wave_id, "check", "Check MGN", "quiet")
             + _wave_form(project_id, wave_id, "accept", "The test passed", "primary")
         )
     if stage == "ready":
@@ -562,6 +565,18 @@ def _wave_actions(project_id: str, wave: dict) -> str:
             check="The old servers are no longer needed for this wave.",
         )
     return ""
+
+
+def _mgn_test_step(project_id: str, wave_id: str) -> str:
+    return """
+      <div class="alert info mgn-step">
+        <p class="kicker">Required in the MGN console</p>
+        <ol>
+          <li>Open each server in this wave in the AWS MGN console.</li>
+          <li>Finish its test so it shows <strong>Ready for cutover</strong>. This tool cannot do that step.</li>
+          <li>Come back here and click <strong>Check MGN</strong>. Switching stays blocked until every server is ready.</li>
+        </ol>
+      </div>"""
 
 
 def _wave_form(project_id: str, wave_id: str, step: str, label: str, kind: str, check: str = "") -> str:
