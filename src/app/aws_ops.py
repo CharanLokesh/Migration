@@ -603,6 +603,327 @@ def archive_wave(project, hostnames: list[str]) -> int:
     )
 
 
+def remove_migration(project, network: dict, servers: list) -> None:
+    """Remove the AWS resources this migration created.
+
+    A VPC the client already owned is left in place. The Application Migration
+    Service roles for the whole account are left in place too.
+    """
+    session = _session(project)
+    ec2 = session.client("ec2")
+    mgn = session.client("mgn")
+    sources = _sources_for_hosts(project, [server["hostname"] for server in servers])
+    templates = _source_launch_templates(ec2, mgn, sources)
+    instance_ids = _instance_ids(ec2, mgn, project, network, sources)
+    volumes = _volume_ids(ec2, instance_ids)
+    _terminate(ec2, instance_ids)
+    _drop_sources(mgn, sources)
+    _delete_jobs(mgn, _wave_job_ids(project))
+    leftover = _instance_ids(ec2, mgn, project, network, [])
+    volumes.update(_volume_ids(ec2, leftover))
+    _terminate(ec2, leftover)
+    _delete_snapshots(ec2, volumes, {source["sourceServerID"] for source in sources})
+    _delete_volumes(ec2, volumes)
+    _delete_launch_templates(ec2, templates)
+    _delete_replication_template_if_ours(mgn, network)
+    if network.get("mode") == "existing":
+        _delete_app_group(ec2, network.get("security_group_id") or "")
+        return
+    vpc_id = network.get("vpc_id") or ""
+    if vpc_id:
+        _delete_created_vpc(ec2, project, vpc_id)
+
+
+def _sources_for_hosts(project, hostnames: list[str]) -> list[dict]:
+    wanted = {str(name).lower() for name in hostnames}
+    if not wanted:
+        return []
+    matched = []
+    for source in _sources_or_empty(project):
+        hints = source.get("sourceProperties", {}).get("identificationHints", {})
+        hostname = (hints.get("hostname") or hints.get("fqdn") or "").split(".")[0].lower()
+        if hostname in wanted:
+            matched.append(source)
+    return matched
+
+
+def _sources_or_empty(project) -> list[dict]:
+    try:
+        return _sources(project)
+    except AwsOpError as exc:
+        if "not initialized" in str(exc).lower():
+            return []
+        raise
+
+
+def _wave_job_ids(project) -> list[str]:
+    found = []
+    for wave in json.loads(project.get("waves_json") or "[]"):
+        for job_id in wave.get("job_ids") or []:
+            if job_id and job_id not in found:
+                found.append(job_id)
+    return found
+
+
+def _instance_ids(ec2, mgn, project, network: dict, sources: list[dict]) -> list[str]:
+    found = set()
+    for source in sources:
+        launched = (source.get("lifeCycle") or {}).get("launchedInstance") or {}
+        if launched.get("ec2InstanceID"):
+            found.add(launched["ec2InstanceID"])
+    found.update(_instances_from_jobs(mgn, _wave_job_ids(project)))
+    found.update(
+        _described_instances(ec2, [{"Name": "tag:MigrateProjectId", "Values": [project["pk"]]}])
+    )
+    vpc_id = network.get("vpc_id") or ""
+    if network.get("mode") != "existing" and vpc_id:
+        found.update(_described_instances(ec2, [{"Name": "vpc-id", "Values": [vpc_id]}]))
+    return sorted(found)
+
+
+def _instances_from_jobs(mgn, job_ids: list[str]) -> set[str]:
+    found = set()
+    for job_id in job_ids:
+        try:
+            items = mgn.describe_jobs(filters={"jobIDs": [job_id]}).get("items", [])
+        except ClientError:
+            continue
+        for job in items:
+            for server in job.get("participatingServers") or []:
+                instance_id = server.get("launchedEc2InstanceID") or ""
+                if instance_id:
+                    found.add(instance_id)
+    return found
+
+
+def _described_instances(ec2, filters: list[dict]) -> set[str]:
+    found = set()
+    token = None
+    while True:
+        kwargs = {"Filters": filters}
+        if token:
+            kwargs["NextToken"] = token
+        page = ec2.describe_instances(**kwargs)
+        for reservation in page.get("Reservations", []):
+            for instance in reservation.get("Instances", []):
+                if instance["State"]["Name"] not in {"terminated", "shutting-down"}:
+                    found.add(instance["InstanceId"])
+        token = page.get("NextToken")
+        if not token:
+            return found
+
+
+def _terminate(ec2, instance_ids: list[str]) -> None:
+    if not instance_ids:
+        return
+    try:
+        ec2.terminate_instances(InstanceIds=instance_ids)
+        ec2.get_waiter("instance_terminated").wait(
+            InstanceIds=instance_ids, WaiterConfig={"Delay": 1, "MaxAttempts": 40}
+        )
+    except (ClientError, BotoCoreError) as exc:
+        raise _client_error(exc) from exc
+
+
+def _drop_sources(mgn, sources: list[dict]) -> None:
+    for source in sources:
+        source_id = source["sourceServerID"]
+        for call in (
+            lambda source_id=source_id: mgn.finalize_cutover(sourceServerID=source_id),
+            lambda source_id=source_id: mgn.disconnect_from_service(sourceServerID=source_id),
+            lambda source_id=source_id: mgn.mark_as_archived(sourceServerID=source_id),
+        ):
+            _ignore(call, {"ConflictException", "UninitializedAccountException", "ResourceNotFoundException", "ValidationException"})
+        try:
+            mgn.delete_source_server(sourceServerID=source_id)
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] not in {"ResourceNotFoundException", "UninitializedAccountException"}:
+                raise _client_error(exc) from exc
+
+
+def _delete_jobs(mgn, job_ids: list[str]) -> None:
+    for job_id in job_ids:
+        _ignore(
+            lambda job_id=job_id: mgn.delete_job(jobID=job_id),
+            {"ResourceNotFoundException", "UninitializedAccountException", "ValidationException"},
+        )
+
+
+def _volume_ids(ec2, instance_ids: list[str]) -> set[str]:
+    found = set()
+    for instance_id in instance_ids:
+        try:
+            described = ec2.describe_instances(InstanceIds=[instance_id])
+        except ClientError:
+            continue
+        for reservation in described.get("Reservations", []):
+            for instance in reservation.get("Instances", []):
+                for mapping in instance.get("BlockDeviceMappings") or []:
+                    volume_id = (mapping.get("Ebs") or {}).get("VolumeId") or ""
+                    if isinstance(volume_id, str) and volume_id:
+                        found.add(volume_id)
+    return found
+
+
+def _source_launch_templates(ec2, mgn, sources: list[dict]) -> list[str]:
+    """Per-server launch templates. The account-wide MGN template is shared, so it stays."""
+    found = []
+    for source in sources:
+        try:
+            launch = mgn.get_launch_configuration(sourceServerID=source["sourceServerID"])
+        except ClientError:
+            continue
+        if not isinstance(launch, dict):
+            continue
+        template_id = launch.get("ec2LaunchTemplateID") or ""
+        if not isinstance(template_id, str) or not template_id or template_id in found:
+            continue
+        try:
+            described = ec2.describe_launch_templates(LaunchTemplateIds=[template_id])
+            name = described["LaunchTemplates"][0].get("LaunchTemplateName") or ""
+        except ClientError:
+            continue
+        if "account_level" in name:
+            continue
+        found.append(template_id)
+    return found
+
+
+def _delete_snapshots(ec2, volume_ids: set[str], source_ids: set[str]) -> None:
+    if not volume_ids and not source_ids:
+        return
+    try:
+        snapshots = ec2.describe_snapshots(OwnerIds=["self"]).get("Snapshots", [])
+    except (ClientError, BotoCoreError) as exc:
+        raise _client_error(exc) from exc
+    for snapshot in snapshots:
+        blob = " ".join(
+            [snapshot.get("Description") or ""]
+            + [tag.get("Value") or "" for tag in snapshot.get("Tags") or []]
+        )
+        if snapshot.get("VolumeId") not in volume_ids and not any(source_id in blob for source_id in source_ids):
+            continue
+        _ignore(
+            lambda snapshot=snapshot: ec2.delete_snapshot(SnapshotId=snapshot["SnapshotId"]),
+            {"InvalidSnapshot.NotFound", "InvalidSnapshot.InUse"},
+        )
+
+
+def _delete_volumes(ec2, volume_ids: set[str]) -> None:
+    for volume_id in volume_ids:
+        _ignore(
+            lambda volume_id=volume_id: ec2.delete_volume(VolumeId=volume_id),
+            {"InvalidVolume.NotFound", "VolumeInUse"},
+        )
+
+
+def _delete_launch_templates(ec2, template_ids: list[str]) -> None:
+    for template_id in template_ids:
+        _ignore(
+            lambda template_id=template_id: ec2.delete_launch_template(LaunchTemplateId=template_id),
+            {"InvalidLaunchTemplateId.NotFound", "InvalidLaunchTemplateId.NotFoundException"},
+        )
+
+
+def _delete_replication_template_if_ours(mgn, network: dict) -> None:
+    """Drop the replication template only when it points at this migration and no sources remain."""
+    subnet_id = network.get("subnet_id") or ""
+    if not subnet_id:
+        return
+    try:
+        described = mgn.describe_replication_configuration_templates()
+        remaining = mgn.describe_source_servers()
+    except ClientError:
+        return
+    if not isinstance(described, dict) or not isinstance(remaining, dict):
+        return
+    if remaining.get("items"):
+        return
+    for item in described.get("items") or []:
+        if item.get("stagingAreaSubnetId") != subnet_id:
+            continue
+        template_id = item.get("replicationConfigurationTemplateID") or ""
+        if not template_id:
+            continue
+        _ignore(
+            lambda template_id=template_id: mgn.delete_replication_configuration_template(
+                replicationConfigurationTemplateID=template_id
+            ),
+            {"ResourceNotFoundException", "UninitializedAccountException", "ConflictException"},
+        )
+
+
+def _delete_app_group(ec2, group_id: str) -> None:
+    if not group_id:
+        return
+    try:
+        group = ec2.describe_security_groups(GroupIds=[group_id])["SecurityGroups"][0]
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] == "InvalidGroup.NotFound":
+            return
+        raise _client_error(exc) from exc
+    if group["GroupName"] != "migrate-app":
+        return
+    try:
+        ec2.delete_security_group(GroupId=group_id)
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] == "DependencyViolation":
+            raise AwsOpError(
+                "The migrate-app security group is still in use, so nothing further was removed."
+            ) from exc
+        raise _client_error(exc) from exc
+
+
+def _delete_created_vpc(ec2, project, vpc_id: str) -> None:
+    try:
+        found = ec2.describe_vpcs(VpcIds=[vpc_id])["Vpcs"]
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] == "InvalidVpcID.NotFound":
+            return
+        raise _client_error(exc) from exc
+    if not found:
+        return
+    vpc = found[0]
+    tags = {tag["Key"]: tag["Value"] for tag in vpc.get("Tags") or []}
+    if vpc.get("IsDefault") or tags.get("MigrateProjectId") != project["pk"]:
+        raise AwsOpError("The network was not created for this migration, so it was left in place.")
+    try:
+        for interface in ec2.describe_network_interfaces(Filters=[{"Name": "vpc-id", "Values": [vpc_id]}])["NetworkInterfaces"]:
+            if interface.get("Status") != "available":
+                continue
+            interface_id = interface["NetworkInterfaceId"]
+            _ignore(
+                lambda interface_id=interface_id: ec2.delete_network_interface(NetworkInterfaceId=interface_id),
+                {"InvalidNetworkInterfaceID.NotFound", "InvalidParameterValue"},
+            )
+        for group in ec2.describe_security_groups(Filters=[{"Name": "vpc-id", "Values": [vpc_id]}])["SecurityGroups"]:
+            if group["GroupName"] == "default":
+                continue
+            ec2.delete_security_group(GroupId=group["GroupId"])
+        for subnet in ec2.describe_subnets(Filters=[{"Name": "vpc-id", "Values": [vpc_id]}])["Subnets"]:
+            ec2.delete_subnet(SubnetId=subnet["SubnetId"])
+        for gateway in ec2.describe_internet_gateways(
+            Filters=[{"Name": "attachment.vpc-id", "Values": [vpc_id]}]
+        )["InternetGateways"]:
+            ec2.detach_internet_gateway(InternetGatewayId=gateway["InternetGatewayId"], VpcId=vpc_id)
+            ec2.delete_internet_gateway(InternetGatewayId=gateway["InternetGatewayId"])
+        for table in ec2.describe_route_tables(Filters=[{"Name": "vpc-id", "Values": [vpc_id]}])["RouteTables"]:
+            if any(association.get("Main") for association in table.get("Associations", [])):
+                continue
+            ec2.delete_route_table(RouteTableId=table["RouteTableId"])
+        ec2.delete_vpc(VpcId=vpc_id)
+    except (ClientError, BotoCoreError) as exc:
+        raise _client_error(exc) from exc
+
+
+def _ignore(call, codes: set[str]) -> None:
+    try:
+        call()
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] not in codes:
+            raise _client_error(exc) from exc
+
+
 def test_status(project, hostnames: list[str], job_ids: list[str]) -> dict:
     """What MGN reports about this wave's test. It does not judge the application; that is the sign-off."""
     matched, missing = _find_sources(project, hostnames)

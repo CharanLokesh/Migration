@@ -226,7 +226,7 @@ def project_page(view: dict) -> str:
         f"<li>{e(item.get('message'))}</li>" for item in view["events"]
     ) or "<li>Nothing has happened yet.</li>"
     body = f"""
-    <p><a class="back" href="/">All migrations</a></p>
+    {_screen_actions(project)}
     <div class="project-head">
       <p class="kicker">{e(project['company'])}</p>
       <h1>{e(project['name'])}</h1>
@@ -241,6 +241,59 @@ def project_page(view: dict) -> str:
       <ul>{events}</ul>
     </details>"""
     return page(project["name"], body)
+
+
+def delete_page(project: dict, blocked: bool, lines: list[str], notes: list[str], ask_name: bool, error: str = "") -> str:
+    project_id = project["pk"]
+    alert = f'<p class="alert bad">{e(error)}</p>' if error else ""
+    items = "".join(f"<li>{e(line)}</li>" for line in lines)
+    kept = "".join(f"<li>{e(note)}</li>" for note in notes)
+    if blocked:
+        action = f'<a class="quiet" href="/projects/{e(project_id)}">Back to the migration</a>'
+    else:
+        name_field = ""
+        if ask_name:
+            name_field = f"""
+            <label for="name">Type {e(project['name'])} to confirm</label>
+            <input id="name" name="name" type="text" autocomplete="off" required>"""
+        action = f"""
+        <form method="post" action="/projects/{e(project_id)}/delete">
+          {name_field}
+          <label class="check"><input type="checkbox" name="confirm" value="yes"> Delete this migration and the resources listed above.</label>
+          <div class="actions">
+            <button class="danger" type="submit">Delete migration</button>
+            <a class="quiet" href="/projects/{e(project_id)}">Back</a>
+          </div>
+        </form>"""
+    body = f"""
+    <section class="stage">
+      <p class="kicker">{e(project['company'])}</p>
+      <h2>Delete {e(project['name'])}</h2>
+      {alert}
+      <p class="help">{"This migration has already been switched, so it cannot be deleted from here. The new servers may be the live service." if blocked else "This removes the migration and the AWS resources it created."}</p>
+      <h3>{"A delete would remove" if blocked else "Removed"}</h3>
+      <ul>{items}</ul>
+      <h3>Left in place</h3>
+      <ul>{kept}</ul>
+      {action}
+    </section>"""
+    return page(f"Delete {project['name']}", body)
+
+
+def _screen_actions(project: dict) -> str:
+    project_id = project["pk"]
+    if project["stage"] in FLOW[2][2]:
+        refresh = _button(project_id, "refresh", "Refresh", "quiet")
+    else:
+        refresh = f'<a class="quiet" href="/projects/{e(project_id)}">Refresh</a>'
+    return f"""
+    <div class="screen-tools">
+      <a class="quiet" href="/">Back</a>
+      <span class="screen-tools-right">
+        {refresh}
+        <a class="danger" href="/projects/{e(project_id)}/delete">Delete</a>
+      </span>
+    </div>"""
 
 
 def _step(view: dict) -> str:

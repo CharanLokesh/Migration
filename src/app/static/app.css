@@ -93,8 +93,38 @@ main {
   letter-spacing: 0.06em;
   text-transform: uppercase;
 }
-.back { color: var(--muted); text-decoration: none; font-size: 14px; }
-.back:hover { color: var(--ink); }
+.screen-tools {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 16px;
+}
+.screen-tools form { margin: 0; }
+.screen-tools-right { display: inline-flex; gap: 8px; align-items: center; }
+a.quiet {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-decoration: none;
+  color: var(--ink-2);
+}
+a.danger, button.danger {
+  height: 36px;
+  padding: 0 14px;
+  border-radius: 8px;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  border: 1px solid #fecaca;
+  background: #fff;
+  color: var(--bad);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-decoration: none;
+}
+a.danger:hover, button.danger:hover { background: var(--bad-soft); }
 
 .steps {
   display: flex;

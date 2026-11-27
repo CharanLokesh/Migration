@@ -70,6 +70,35 @@ def list_projects() -> list[dict]:
     return response.get("Items", [])
 
 
+def delete_project(project: dict) -> None:
+    """Remove the console record for one migration: servers, history, token, and list row."""
+    table = _table()
+    project_id = project["pk"]
+    keys = []
+    token = None
+    while True:
+        kwargs = {
+            "KeyConditionExpression": "pk = :pk",
+            "ExpressionAttributeValues": {":pk": project_id},
+        }
+        if token:
+            kwargs["ExclusiveStartKey"] = token
+        page = table.query(**kwargs)
+        keys.extend({"pk": item["pk"], "sk": item["sk"]} for item in page.get("Items", []))
+        token = page.get("LastEvaluatedKey")
+        if not token:
+            break
+    with table.batch_writer() as batch:
+        for key in keys:
+            batch.delete_item(Key=key)
+        agent = project.get("token") or ""
+        if agent:
+            batch.delete_item(Key={"pk": f"TOKEN#{agent}", "sk": "META"})
+        index_sk = project.get("index_sk") or ""
+        if index_sk:
+            batch.delete_item(Key={"pk": "INDEX", "sk": index_sk})
+
+
 def get_project(project_id: str) -> dict | None:
     item = _table().get_item(Key={"pk": project_id, "sk": "META"}).get("Item")
     return dict(item) if item else None

@@ -14,7 +14,7 @@ from pathlib import Path
 
 from app import aws_ops, gemini, store
 from app.aws_ops import AwsOpError
-from app.pages import access_template, home_page, login_page, policies, project_page, stylesheet
+from app.pages import access_template, delete_page, home_page, login_page, policies, project_page, stylesheet
 from app.planner import CHECKLIST, MGN_REGIONS, MIN_DISCOVERY_DAYS, build_plan, build_waves, cross_wave_links, move_server
 
 AGENT_PATH = Path(__file__).resolve().parents[1] / "agent" / "discover.py"
@@ -48,12 +48,16 @@ def dispatch(method: str, path: str, headers: dict, body: bytes, scheme: str) ->
             return _download_agent()
         if action == "access" and method == "GET":
             return _download_access(project_id)
+        if action == "delete" and method == "GET":
+            return _confirm_delete(project_id)
         if method == "GET" and not action:
             return _show(project_id, headers, scheme)
         if method == "POST" and action == "waves" and len(parts) == 4 and parts[3] == "move":
             return _move(project_id, body)
         if method == "POST" and action == "waves" and len(parts) == 5:
             return _wave(project_id, parts[3], parts[4], body)
+        if method == "POST" and action == "delete":
+            return _delete(project_id, body)
         if method == "POST" and action:
             return _act(project_id, action, body)
     return 404, {"content-type": "text/plain; charset=utf-8"}, "Not found"
@@ -412,6 +416,75 @@ def _wave(project_id: str, wave_id: str, step: str, body: bytes) -> tuple[int, d
     if all(item["stage"] == "verified" for item in waves) and project.get("stage") != "finished":
         store.set_stage(project_id, "finished")
     return _redirect(where)
+
+
+def _migration_is_live(project: dict) -> bool:
+    if project.get("stage") in {"cutover_launched", "finished"}:
+        return True
+    waves = json.loads(project.get("waves_json") or "[]")
+    return any(wave.get("stage") in {"switched", "verified"} for wave in waves)
+
+
+def _removal_copy(project: dict, network: dict | None) -> tuple[list[str], list[str]]:
+    lines = ["The migration record, the servers it listed, and its history in this console."]
+    notes = [
+        "The on-premises servers stay as they are. The replication agent on those machines is not removed.",
+        "DNS is not changed.",
+        "The Application Migration Service roles for the whole account stay, so another migration in this region still works.",
+    ]
+    if (project.get("role_arn") or "").strip():
+        notes.append(
+            f"The access role the client deployed stays. Delete the Migrate-{project['pk']} stack in their account when you no longer need it."
+        )
+    if not network:
+        return lines, notes
+    if network.get("mode") == "existing":
+        lines.append("The migrate-app security group in the client's existing VPC.")
+        lines.append("Test and production copies, their disks and launch templates, and their MGN source servers.")
+        notes.insert(0, "The client's existing VPC and subnet stay.")
+        return lines, notes
+    vpc = network.get("vpc_id") or "created for this migration"
+    lines.append(f"VPC {vpc}, with its subnet, routes, internet gateway, security group, and disks.")
+    lines.append("Test and production copies, their launch templates, the MGN source servers, and the snapshots MGN made for those servers.")
+    return lines, notes
+
+
+def _confirm_delete(project_id: str) -> tuple[int, dict, str]:
+    project = store.get_project(project_id)
+    if project is None:
+        return 404, {"content-type": "text/plain; charset=utf-8"}, "Migration not found"
+    network = json.loads(project["network_json"]) if project.get("network_json") else None
+    lines, notes = _removal_copy(project, network)
+    page = delete_page(project, _migration_is_live(project), lines, notes, ask_name=bool(network))
+    return 200, {"content-type": "text/html; charset=utf-8"}, page
+
+
+def _delete(project_id: str, body: bytes) -> tuple[int, dict, str]:
+    project = store.get_project(project_id)
+    if project is None:
+        return 404, {"content-type": "text/plain; charset=utf-8"}, "Migration not found"
+    network = json.loads(project["network_json"]) if project.get("network_json") else None
+    lines, notes = _removal_copy(project, network)
+    blocked = _migration_is_live(project)
+
+    def again(error: str) -> tuple[int, dict, str]:
+        page = delete_page(project, blocked, lines, notes, ask_name=bool(network), error=error)
+        return 200, {"content-type": "text/html; charset=utf-8"}, page
+
+    if blocked:
+        return again("This migration has been switched. The new servers were left in place.")
+    fields = _form(body)
+    if fields.get("confirm") != "yes":
+        return again("Tick the confirmation box first.")
+    if network and fields.get("name", "").strip() != project.get("name", ""):
+        return again("Type the migration name exactly.")
+    if network:
+        try:
+            aws_ops.remove_migration(project, network, store.list_servers(project_id))
+        except AwsOpError as exc:
+            return again(str(exc))
+    store.delete_project(project)
+    return _redirect("/")
 
 
 def _download_access(project_id: str) -> tuple[int, dict, str]:

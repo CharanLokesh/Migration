@@ -554,3 +554,151 @@ class LiftAndShiftTests(unittest.TestCase):
         kwargs = mgn.create_replication_configuration_template.call_args.kwargs
         self.assertEqual(kwargs["dataPlaneRouting"], "PRIVATE_IP")
         self.assertFalse(kwargs["createPublicIP"])
+
+
+class DeleteMigrationTests(unittest.TestCase):
+    def setUp(self):
+        self.mock = mock_aws()
+        self.mock.start()
+        boto3.client("dynamodb", region_name="ap-south-1").create_table(
+            TableName="migrate",
+            AttributeDefinitions=[{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "sk", "AttributeType": "S"}],
+            KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "sk", "KeyType": "RANGE"}],
+            BillingMode="PAY_PER_REQUEST",
+        )
+        _status, headers, _body = dispatch("POST", "/login", {}, b"password=dev", "http")
+        self.auth = {"cookie": headers["set-cookie"].split(";", 1)[0], "host": "127.0.0.1:8000"}
+
+    def tearDown(self):
+        self.mock.stop()
+
+    def _open(self, name="Shop"):
+        status, headers, _body = dispatch(
+            "POST", "/projects", self.auth,
+            f"company=Northwind&name={name}&region=ap-south-1&account_id=123456789012".encode(),
+            "http",
+        )
+        self.assertEqual(status, 303)
+        return headers["location"].rsplit("/", 1)[-1]
+
+    def test_delete_removes_a_migration_that_has_not_created_aws_resources(self):
+        project_id = self._open()
+        page = dispatch("GET", f"/projects/{project_id}/delete", self.auth, b"", "http")[2]
+        self.assertIn("Delete Shop", page)
+        self.assertIn("migration record", page)
+        self.assertIn("on-premises servers stay", page)
+        self.assertNotIn('name="name"', page)
+
+        refused = dispatch("POST", f"/projects/{project_id}/delete", self.auth, b"", "http")
+        self.assertEqual(refused[0], 200)
+        self.assertIn("Tick the confirmation", refused[2])
+        self.assertIsNotNone(store.get_project(project_id))
+
+        status, headers, _body = dispatch(
+            "POST", f"/projects/{project_id}/delete", self.auth, b"confirm=yes", "http"
+        )
+        self.assertEqual(status, 303)
+        self.assertEqual(headers["location"], "/")
+        self.assertIsNone(store.get_project(project_id))
+        self.assertEqual(store.list_projects(), [])
+
+    def test_delete_of_a_created_network_requires_the_name_and_removes_aws_resources(self):
+        project_id = self._open()
+        store.save_network(project_id, json.dumps({"mode": "new", "vpc_id": "vpc-1", "subnet_id": "subnet-1", "security_group_id": "sg-1"}))
+        page = dispatch("GET", f"/projects/{project_id}/delete", self.auth, b"", "http")[2]
+        self.assertIn("Type Shop to confirm", page)
+        self.assertIn("vpc-1", page)
+
+        wrong = dispatch("POST", f"/projects/{project_id}/delete", self.auth, b"confirm=yes&name=Other", "http")
+        self.assertIn("Type the migration name exactly.", wrong[2])
+        self.assertIsNotNone(store.get_project(project_id))
+
+        with patch("app.service.aws_ops.remove_migration") as remove:
+            status, _headers, _body = dispatch(
+                "POST", f"/projects/{project_id}/delete", self.auth, b"confirm=yes&name=Shop", "http"
+            )
+        self.assertEqual(status, 303)
+        remove.assert_called_once()
+        self.assertIsNone(store.get_project(project_id))
+
+    def test_a_switched_migration_cannot_be_deleted(self):
+        project_id = self._open()
+        store.save_waves(project_id, [{"id": "wave-1", "name": "Wave 1", "servers": ["ubuntu"], "stage": "switched", "job_ids": []}])
+        page = dispatch("GET", f"/projects/{project_id}/delete", self.auth, b"", "http")[2]
+        self.assertIn("already been switched", page)
+        self.assertNotIn("Delete migration</button>", page)
+        status, _headers, body = dispatch(
+            "POST", f"/projects/{project_id}/delete", self.auth, b"confirm=yes&name=Shop", "http"
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("left in place", body)
+        self.assertIsNotNone(store.get_project(project_id))
+
+    def test_remove_migration_deletes_only_the_vpc_it_created(self):
+        ec2 = boto3.client("ec2", region_name="ap-south-1")
+        vpc_id = ec2.create_vpc(CidrBlock="10.40.0.0/16")["Vpc"]["VpcId"]
+        ec2.create_tags(Resources=[vpc_id], Tags=[{"Key": "MigrateProjectId", "Value": PROJECT_ID}])
+        subnet_id = ec2.create_subnet(VpcId=vpc_id, CidrBlock="10.40.1.0/24")["Subnet"]["SubnetId"]
+        gateway_id = ec2.create_internet_gateway()["InternetGateway"]["InternetGatewayId"]
+        ec2.attach_internet_gateway(InternetGatewayId=gateway_id, VpcId=vpc_id)
+        group_id = ec2.create_security_group(GroupName="migrate-app", Description="app", VpcId=vpc_id)["GroupId"]
+        image_id = ec2.describe_images()["Images"][0]["ImageId"]
+        instance_id = ec2.run_instances(ImageId=image_id, MinCount=1, MaxCount=1, InstanceType="t3.micro", SubnetId=subnet_id)["Instances"][0]["InstanceId"]
+        kept = ec2.create_vpc(CidrBlock="10.80.0.0/16")["Vpc"]["VpcId"]
+        mgn = MagicMock()
+        mgn.describe_jobs.return_value = {"items": [{"participatingServers": [{"launchedEc2InstanceID": instance_id}]}]}
+        source = {
+            "sourceServerID": "s-ubuntu",
+            "sourceProperties": {"identificationHints": {"hostname": "ubuntu"}},
+            "lifeCycle": {"launchedInstance": {"ec2InstanceID": instance_id}},
+        }
+        project = {
+            "pk": PROJECT_ID,
+            "region": "ap-south-1",
+            "role_arn": "arn:aws:iam::210987654321:role/Migrate-x",
+            "waves_json": json.dumps([{"job_ids": ["job-1"]}]),
+        }
+        network = {"mode": "new", "vpc_id": vpc_id, "subnet_id": subnet_id, "security_group_id": group_id}
+
+        class Clients:
+            def client(self, name):
+                if name == "ec2":
+                    return ec2
+                if name == "mgn":
+                    return mgn
+                raise AssertionError(name)
+
+        with patch("app.aws_ops._session", return_value=Clients()), patch("app.aws_ops._sources", return_value=[source]):
+            aws_ops.remove_migration(project, network, [{"hostname": "ubuntu"}])
+
+        with self.assertRaises(ClientError):
+            ec2.describe_vpcs(VpcIds=[vpc_id])
+        self.assertEqual(ec2.describe_vpcs(VpcIds=[kept])["Vpcs"][0]["VpcId"], kept)
+        mgn.delete_source_server.assert_called_once_with(sourceServerID="s-ubuntu")
+        mgn.delete_job.assert_called_once_with(jobID="job-1")
+
+    def test_remove_migration_leaves_an_existing_vpc(self):
+        ec2 = boto3.client("ec2", region_name="ap-south-1")
+        vpc_id = ec2.create_vpc(CidrBlock="10.20.0.0/16")["Vpc"]["VpcId"]
+        subnet_id = ec2.create_subnet(VpcId=vpc_id, CidrBlock="10.20.1.0/24")["Subnet"]["SubnetId"]
+        group_id = ec2.create_security_group(GroupName="migrate-app", Description="app", VpcId=vpc_id)["GroupId"]
+        mgn = MagicMock()
+        mgn.describe_jobs.return_value = {"items": []}
+        project = {"pk": PROJECT_ID, "region": "ap-south-1", "role_arn": "arn:aws:iam::210987654321:role/Migrate-x", "waves_json": "[]"}
+        network = {"mode": "existing", "vpc_id": vpc_id, "subnet_id": subnet_id, "security_group_id": group_id}
+
+        class Clients:
+            def client(self, name):
+                if name == "ec2":
+                    return ec2
+                if name == "mgn":
+                    return mgn
+                raise AssertionError(name)
+
+        with patch("app.aws_ops._session", return_value=Clients()), patch("app.aws_ops._sources", return_value=[]):
+            aws_ops.remove_migration(project, network, [])
+
+        self.assertEqual(ec2.describe_vpcs(VpcIds=[vpc_id])["Vpcs"][0]["VpcId"], vpc_id)
+        self.assertEqual(ec2.describe_subnets(SubnetIds=[subnet_id])["Subnets"][0]["SubnetId"], subnet_id)
+        with self.assertRaises(ClientError):
+            ec2.describe_security_groups(GroupIds=[group_id])
