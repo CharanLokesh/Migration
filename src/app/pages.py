@@ -119,6 +119,68 @@ document.querySelectorAll("[data-copy]").forEach(function (button) {{
     }});
   }});
 }});
+(function () {{
+  var workspace = document.getElementById("workspace");
+  if (!workspace) return;
+  var splitter = workspace.querySelector(".splitter");
+  var log = workspace.querySelector(".guide-log");
+  var widthKey = "migrate-guide-width";
+  var hiddenKey = "migrate-guide-hidden";
+  function remember(name, value) {{
+    try {{ localStorage.setItem(name, value); }} catch (error) {{}}
+  }}
+  function stored(name) {{
+    try {{ return localStorage.getItem(name); }} catch (error) {{ return null; }}
+  }}
+  function clamp(width) {{
+    var bounds = workspace.getBoundingClientRect();
+    return Math.max(300, Math.min(width, Math.round(bounds.width * 0.5)));
+  }}
+  function applyWidth(width) {{
+    var next = clamp(width);
+    workspace.style.setProperty("--guide-width", next + "px");
+    remember(widthKey, String(next));
+  }}
+  var saved = parseInt(stored(widthKey) || "", 10);
+  if (saved) applyWidth(saved);
+  if (stored(hiddenKey) === "1") workspace.classList.add("guide-hidden");
+  workspace.querySelector("[data-guide-collapse]").addEventListener("click", function () {{
+    workspace.classList.add("guide-hidden");
+    remember(hiddenKey, "1");
+  }});
+  workspace.querySelector("[data-guide-open]").addEventListener("click", function () {{
+    workspace.classList.remove("guide-hidden");
+    remember(hiddenKey, "0");
+  }});
+  if (log) log.scrollTop = log.scrollHeight;
+  var dragging = false;
+  splitter.addEventListener("pointerdown", function (event) {{
+    if (workspace.classList.contains("guide-hidden")) return;
+    dragging = true;
+    splitter.setPointerCapture(event.pointerId);
+    document.body.classList.add("resizing");
+  }});
+  splitter.addEventListener("pointermove", function (event) {{
+    if (!dragging) return;
+    var bounds = workspace.getBoundingClientRect();
+    applyWidth(bounds.right - event.clientX);
+  }});
+  function stopDrag() {{
+    dragging = false;
+    document.body.classList.remove("resizing");
+  }}
+  splitter.addEventListener("pointerup", stopDrag);
+  splitter.addEventListener("pointercancel", stopDrag);
+  splitter.addEventListener("dblclick", function () {{ applyWidth(380); }});
+  splitter.addEventListener("keydown", function (event) {{
+    var current = parseInt(getComputedStyle(workspace).getPropertyValue("--guide-width"), 10) || 380;
+    if (event.key === "ArrowLeft") current += 24;
+    else if (event.key === "ArrowRight") current -= 24;
+    else return;
+    event.preventDefault();
+    applyWidth(current);
+  }});
+}})();
 </script>
 </body>
 </html>"""
@@ -225,7 +287,8 @@ def project_page(view: dict) -> str:
     events = "".join(
         f"<li>{e(item.get('message'))}</li>" for item in view["events"]
     ) or "<li>Nothing has happened yet.</li>"
-    body = f"""
+    work = f"""
+    <div class="guide-work">
     {_screen_actions(project)}
     <div class="project-head">
       <p class="kicker">{e(project['company'])}</p>
@@ -239,8 +302,40 @@ def project_page(view: dict) -> str:
     <details class="history">
       <summary>What has happened</summary>
       <ul>{events}</ul>
-    </details>"""
-    return page(project["name"], body)
+    </details>
+    </div>"""
+    return page(project["name"], f'<div class="workspace" id="workspace">{work}<div class="splitter" role="separator" aria-orientation="vertical" aria-label="Resize the guide" tabindex="0"></div>{_guide(view)}<button type="button" class="guide-restore" data-guide-open>Show guide</button></div>')
+
+
+def _guide(view: dict) -> str:
+    project = view["project"]
+    messages = []
+    for item in view.get("chat") or []:
+        mine = item.get("role") != "guide"
+        who = "You" if mine else "Guide"
+        messages.append(
+            f'<article class="bubble {"mine" if mine else "theirs"}"><p class="who">{who}</p><p>{e(item.get("text"))}</p></article>'
+        )
+    log = "".join(messages) or '<p class="guide-empty">Ask what to do next, or what a server, port, or connection means.</p>'
+    error = view.get("guide_error") or ""
+    alert = f'<p class="alert bad">{e(error)}</p>' if error else ""
+    return f"""
+    <aside class="guide" id="guide">
+      <header class="guide-bar">
+        <div>
+          <strong>Guide</strong>
+          <p>This migration only. Nothing here changes AWS.</p>
+        </div>
+        <button type="button" class="ghost" data-guide-collapse>Hide</button>
+      </header>
+      <div class="guide-log">{log}</div>
+      {alert}
+      <form class="composer" method="post" action="/projects/{e(project['pk'])}/chat">
+        <label class="guide-label" for="guide-message">Message</label>
+        <textarea id="guide-message" name="message" rows="2" maxlength="2000" required placeholder="Ask about this migration"></textarea>
+        <button class="primary" type="submit">Send</button>
+      </form>
+    </aside>"""
 
 
 def delete_page(project: dict, blocked: bool, lines: list[str], notes: list[str], ask_name: bool, error: str = "") -> str:
@@ -385,6 +480,7 @@ def _plan(view: dict) -> str:
       {_region_costs(plan)}
       {_blockers(plan)}
       {_external(plan)}
+      {_infra_report(view)}
       <div class="actions">{rebuild}</div>
       {_network_setup(view)}
       {_checklist(view)}
@@ -408,6 +504,62 @@ def _external(plan: dict) -> str:
           <thead><tr><th>From</th><th>To</th></tr></thead>
           <tbody>{rows}</tbody>
         </table></div>
+      </section>"""
+
+
+def _infra_report(view: dict) -> str:
+    project = view["project"]
+    report = view.get("infra_report") or {}
+    button = "Write it again" if report else "Write the infrastructure report"
+    form = f"""
+      <form method="post" action="/projects/{e(project['pk'])}/report">
+        <button class="quiet" type="submit">{button}</button>
+      </form>"""
+    if not report:
+        return f"""
+      <section class="report">
+        <p class="kicker">Infrastructure report</p>
+        <p class="help">Reads this plan and recommends where the servers should live. Nothing is created.</p>
+        {form}
+      </section>"""
+    placement = {
+        "existing": "Use the client's existing VPC.",
+        "new": "A new VPC, after the address check.",
+    }.get(report.get("placement") or "", "")
+    parts = []
+    if placement:
+        parts.append(f"<p><strong>{e(placement)}</strong></p>")
+    if report.get("headline"):
+        parts.append(f"<p class='quote'>{e(report['headline'])}</p>")
+    for label, key in (
+        ("Where it should live", "network"),
+        ("Addresses", "addressing"),
+        ("Firewall", "firewall"),
+    ):
+        if report.get(key):
+            parts.append(f"<h3>{label}</h3><p>{e(report[key])}</p>")
+    links = report.get("connections") or []
+    if links:
+        rows = "".join(
+            f"<tr><td>{e(item.get('from'))}</td><td>{e(item.get('to'))}</td><td>{e(item.get('decision'))}</td></tr>"
+            for item in links
+            if isinstance(item, dict)
+        )
+        parts.append(
+            "<h3>Connections</h3><div class='table-wrap'><table>"
+            "<thead><tr><th>From</th><th>To</th><th>What to do</th></tr></thead>"
+            f"<tbody>{rows}</tbody></table></div>"
+        )
+    steps = report.get("before_create") or []
+    if steps:
+        items = "".join(f"<li>{e(step)}</li>" for step in steps)
+        parts.append(f"<h3>Before the network is created</h3><ul>{items}</ul>")
+    body = "".join(parts)
+    return f"""
+      <section class="report">
+        <p class="kicker">Infrastructure report</p>
+        {body}
+        {form}
       </section>"""
 
 

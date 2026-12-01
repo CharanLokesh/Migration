@@ -149,7 +149,16 @@ def save_role(project_id: str, role_arn: str) -> None:
 
 
 def save_plan(project_id: str, plan_json: str) -> None:
-    _update_meta(project_id, {"plan_json": plan_json, "stage": "plan_ready", "last_error": "", "advice": ""})
+    _update_meta(
+        project_id,
+        {
+            "plan_json": plan_json,
+            "stage": "plan_ready",
+            "last_error": "",
+            "advice": "",
+            "infra_report_json": "",
+        },
+    )
     project = get_project(project_id)
     if project and project.get("index_sk"):
         _table().update_item(
@@ -162,6 +171,14 @@ def save_plan(project_id: str, plan_json: str) -> None:
 
 def save_setup(project_id: str, setup: dict) -> None:
     _update_meta(project_id, {"setup_json": json.dumps(setup)})
+
+
+def save_infra_report(project_id: str, report_json: str) -> None:
+    _update_meta(project_id, {"infra_report_json": report_json, "last_error": "", "advice": ""})
+
+
+def save_chat(project_id: str, messages: list[dict], error: str = "") -> None:
+    _update_meta(project_id, {"chat_json": json.dumps(messages[-24:]), "guide_error": error})
 
 
 def save_waves(project_id: str, waves: list[dict]) -> None:

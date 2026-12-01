@@ -194,7 +194,7 @@ a.danger:hover, button.danger:hover { background: var(--bad-soft); }
 
 /* Forms */
 label { display: block; font-size: 13px; font-weight: 600; color: var(--ink-2); margin: 14px 0 6px; }
-input[type="text"], input[type="password"], select {
+input[type="text"], input[type="password"], textarea, select {
   width: 100%;
   border: 1px solid var(--line-strong);
   background: #fff;
@@ -203,7 +203,8 @@ input[type="text"], input[type="password"], select {
   color: var(--ink);
 }
 select { width: auto; min-width: 140px; padding: 7px 10px; }
-input:focus, select:focus, button:focus-visible, a:focus-visible, summary:focus-visible {
+textarea { min-height: 72px; resize: vertical; }
+input:focus, textarea:focus, select:focus, button:focus-visible, a:focus-visible, summary:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
@@ -299,6 +300,18 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
 .advice p { margin: 0; }
 .advice .kicker { color: var(--warn); }
 .advice ul { margin: 6px 0 0; padding-left: 18px; }
+.report {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--accent);
+  border-radius: 8px;
+  padding: 14px 16px;
+  margin: 16px 0;
+}
+.report h3 { margin: 14px 0 4px; }
+.report p { margin: 6px 0 0; }
+.report ul { margin: 6px 0 0; padding-left: 18px; }
+.report .kicker { color: var(--accent-ink); }
 
 /* Commands and code */
 .command {
@@ -429,7 +442,139 @@ details pre { margin-top: 8px; }
 .signout { margin-top: auto; }
 .sidebar .ghost { color: #94a3b8; }
 .sidebar .ghost:hover { color: #fff; background: #1e293b; }
-.shell main { width: 100%; max-width: 1120px; margin: 0 auto; padding: 28px 32px 64px; }
+.shell main { width: 100%; max-width: 1280px; margin: 0 auto; padding: 28px 32px 64px; }
+.shell main:has(.workspace) {
+  max-width: none;
+  height: 100vh;
+  padding: 16px 16px 16px 20px;
+  overflow: hidden;
+}
+.workspace {
+  --guide-width: 380px;
+  display: grid;
+  grid-template-columns: minmax(420px, 1fr) 12px var(--guide-width);
+  height: 100%;
+  min-height: 0;
+}
+.guide-work {
+  min-width: 0;
+  overflow: auto;
+  padding-right: 8px;
+}
+.splitter {
+  cursor: col-resize;
+  position: relative;
+  touch-action: none;
+}
+.splitter::before {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 3px;
+  width: 6px;
+  height: 36px;
+  margin-top: -18px;
+  border-radius: 6px;
+  background: #cbd5e1;
+  box-shadow: 0 0 0 1px #fff;
+}
+.splitter:hover::before, .splitter:focus-visible::before { background: var(--accent); }
+body.resizing { cursor: col-resize; user-select: none; }
+.guide {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: #fff;
+  border: 1px solid #d5dee8;
+  border-radius: 12px;
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.06);
+  overflow: hidden;
+}
+.guide-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 14px 14px 12px;
+  border-bottom: 1px solid var(--line);
+}
+.guide-bar strong { display: block; font-size: 14px; font-weight: 650; }
+.guide-bar p { margin: 2px 0 0; color: var(--muted); font-size: 12px; }
+.guide-bar .ghost { height: 32px; }
+.guide-log {
+  flex: 1;
+  overflow: auto;
+  padding: 16px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  background: #f8fafc;
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+}
+.guide-empty { margin: 0; color: var(--muted); font-size: 13px; }
+.bubble { max-width: 92%; }
+.bubble .who { margin: 0 0 4px; font-size: 11px; font-weight: 650; letter-spacing: 0.04em; text-transform: uppercase; }
+.bubble p:last-child { margin: 0; white-space: pre-wrap; font-size: 14px; line-height: 1.5; }
+.bubble.theirs .who { color: var(--accent-ink); }
+.bubble.theirs p:last-child {
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 4px 12px 12px 12px;
+  padding: 10px 12px;
+}
+.bubble.mine { align-self: flex-end; }
+.bubble.mine .who { text-align: right; color: var(--muted); }
+.bubble.mine p:last-child {
+  background: #0f172a;
+  color: #f8fafc;
+  border-radius: 12px 4px 12px 12px;
+  padding: 10px 12px;
+}
+.guide .alert { margin: 0 14px 8px; }
+.composer {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: end;
+  padding: 12px;
+  border-top: 1px solid var(--line);
+  background: #fff;
+}
+.composer textarea { min-height: 44px; max-height: 140px; }
+.guide-label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  border: 0;
+}
+.guide-restore {
+  display: none;
+  position: absolute;
+  top: 50%;
+  right: 0;
+  transform: translateY(-50%);
+  z-index: 2;
+  height: 36px;
+  padding: 0 14px;
+  border: 1px solid var(--line-strong);
+  border-right: 0;
+  border-radius: 8px 0 0 8px;
+  background: #fff;
+  color: var(--ink);
+  font-weight: 650;
+  cursor: pointer;
+}
+.workspace { position: relative; }
+.workspace.guide-hidden { grid-template-columns: minmax(0, 1fr) 0 0; }
+.workspace.guide-hidden .splitter,
+.workspace.guide-hidden .guide { display: none; }
+.workspace.guide-hidden .guide-restore { display: inline-flex; align-items: center; }
 
 .page-head { display: flex; justify-content: space-between; align-items: flex-end; margin-bottom: 16px; }
 .page-head h1 { font-size: 24px; font-weight: 700; letter-spacing: -0.02em; margin: 0; }
@@ -466,6 +611,12 @@ details pre { margin-top: 8px; }
   .nav { flex-direction: row; gap: 4px; }
   .signout { margin-top: 0; margin-left: auto; }
   .shell main { padding: 18px 14px 48px; }
+  .shell main:has(.workspace) { height: auto; overflow: visible; padding: 16px 14px 32px; }
+  .workspace, .workspace.guide-hidden { display: flex; flex-direction: column; height: auto; }
+  .splitter { display: none; }
+  .guide { height: 70vh; }
+  .guide-work { overflow: visible; padding-right: 0; }
+  .guide-restore { position: static; border-right: 1px solid var(--line-strong); border-radius: 8px; margin-bottom: 12px; }
   .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .home { grid-template-columns: 1fr; }
 }

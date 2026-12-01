@@ -19,7 +19,7 @@ from agent.discover import (  # noqa: E402
     parse_ss,
     readiness_warnings,
 )
-from app.gemini import troubleshoot  # noqa: E402
+from app.gemini import guide, recommend_infrastructure, troubleshoot  # noqa: E402
 from app.aws_ops import replication_commands, servers_for_replication  # noqa: E402
 from app.pages import access_template, project_page  # noqa: E402
 from app.planner import build_plan, monthly_compute_usd  # noqa: E402
@@ -292,6 +292,112 @@ class PlanTests(unittest.TestCase):
             with patch("app.gemini.urllib.request.urlopen", return_value=Response()):
                 text = troubleshoot("replicating", "Access denied", "Northwind", "ap-south-1")
         self.assertIn("external id", text)
+
+    def test_missing_key_skips_the_infrastructure_report(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("GROQ_API_KEY", None)
+            with patch("app.gemini.urllib.request.urlopen") as opened:
+                report = recommend_infrastructure({"servers": []}, "Northwind", "us-east-1")
+        self.assertEqual(report["error"], "missing_key")
+        opened.assert_not_called()
+
+    def test_reads_an_infrastructure_report_and_marks_a_private_destination(self):
+        answer = {
+            "placement": "existing",
+            "headline": "Use the network the client already has.",
+            "network": "Place the server in the existing private subnet.",
+            "addressing": "Do not create 10.40.0.0/16 until overlap is checked.",
+            "firewall": "Open the application ports only to the office range.",
+            "connections": [
+                {"from": "ubuntu", "to": "10.0.2.2:65441", "decision": "Keep it reachable from AWS."}
+            ],
+            "before_create": ["Confirm 10.40.0.0/16 is unused."],
+        }
+        payload = {"choices": [{"message": {"content": "```json\n" + json.dumps(answer) + "\n```"}}]}
+        seen = {}
+
+        class Response:
+            def read(self):
+                return json.dumps(payload).encode()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        def capture(request, timeout=30):
+            seen["body"] = request.data.decode()
+            return Response()
+
+        plan = {
+            "servers": [
+                {"hostname": "ubuntu", "instance_type": "t3.small", "disk_gb": 24, "ports": [53, 6010, 8080]}
+            ],
+            "admin_ports": [22],
+            "network": {"cidr": "10.40.0.0/16", "subnet": "10.40.1.0/24", "public": True},
+            "external_dependencies": [{"source": "ubuntu", "remote_ip": "10.0.2.2", "port": 65441}],
+            "cost_estimate": {"total_monthly_usd": 17.1},
+        }
+        with patch.dict(os.environ, {"GROQ_API_KEY": "test-key"}):
+            with patch("app.gemini.urllib.request.urlopen", side_effect=capture):
+                report = recommend_infrastructure(plan, "Test", "us-east-1")
+        self.assertEqual(report["placement"], "existing")
+        self.assertEqual(report["connections"][0]["decision"], "Keep it reachable from AWS.")
+        content = json.loads(seen["body"])["messages"][0]["content"]
+        self.assertIn('"private": true', content)
+        self.assertNotIn("error", report)
+
+    def test_guide_replies_from_the_migration_and_hides_how_the_console_works(self):
+        payload = {"choices": [{"message": {"content": "Save the checklist, then create the network."}}]}
+        seen = {}
+
+        class Response:
+            def read(self):
+                return json.dumps(payload).encode()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        def capture(request, timeout=30):
+            seen["body"] = request.data.decode()
+            return Response()
+
+        facts = {
+            "client": "Northwind",
+            "migration": "Shop",
+            "servers_seen": [{"hostname": "josh", "ports": [445]}],
+            "screen": ["Save checklist. All eight items are required before the network is created."],
+        }
+        with patch.dict(os.environ, {"GROQ_API_KEY": "test-key"}):
+            with patch("app.gemini.urllib.request.urlopen", side_effect=capture):
+                reply = guide(
+                    "What should I do next?",
+                    facts,
+                    [{"role": "user", "text": "Earlier question"}, {"role": "guide", "text": "Earlier answer"}],
+                )
+        self.assertEqual(reply["text"], "Save the checklist, then create the network.")
+        content = json.loads(seen["body"])["messages"]
+        self.assertEqual(content[0]["role"], "system")
+        self.assertIn("josh", content[0]["content"])
+        self.assertIn("What should I do next?", content[-1]["content"])
+        self.assertIn("Earlier answer", content[2]["content"])
+        secret = content[0]["content"].lower()
+        self.assertNotIn("groq", secret)
+        self.assertNotIn("hardcoded", secret)
+        self.assertNotIn("fixed template", secret)
+        self.assertNotIn("source code", secret)
+
+    def test_missing_key_skips_the_guide(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("GROQ_API_KEY", None)
+            with patch("app.gemini.urllib.request.urlopen") as opened:
+                reply = guide("What next?", {"client": "Northwind"}, [])
+        self.assertEqual(reply["error"], "missing_key")
+        opened.assert_not_called()
 
 
 if __name__ == "__main__":

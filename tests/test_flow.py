@@ -114,6 +114,7 @@ class FlowTests(unittest.TestCase):
         self.assertIn("Save the role above", page)
         self.assertNotIn("I have agreed to switch", page)
         self.assertIn("Discovery started today", page)
+        self.assertIn("Write the infrastructure report", page)
         with patch("app.service.gemini.troubleshoot", return_value="Check that the role trusts this tool."):
             dispatch("POST", f"/projects/{project_id}/checklist", self._auth(), CHECK_ALL, "http")
             dispatch("POST", f"/projects/{project_id}/approve", self._auth(), b"", "http")
@@ -197,6 +198,97 @@ class FlowTests(unittest.TestCase):
         self.assertIn("Estimated monthly AWS spend", page)
         self.assertIn("Low root disk space", page)
         self.assertIn("$33.40", page)
+
+    def test_infrastructure_report_is_shown_and_cleared_when_the_plan_is_rebuilt(self):
+        _status, headers, _body = dispatch(
+            "POST",
+            "/projects",
+            self._auth(),
+            b"company=Northwind&name=Shop&region=us-east-1&account_id=123456789012",
+            "http",
+        )
+        project_id = headers["location"].rsplit("/", 1)[-1]
+        _status, _headers, page = dispatch("GET", f"/projects/{project_id}", self._auth(), b"", "http")
+        token = page.split("--token ", 1)[1].split("<", 1)[0].strip()
+        check = {
+            "hostname": "ubuntu",
+            "cpu": 2,
+            "ram_mb": 2048,
+            "disk_gb": 24,
+            "cpu_percent": 5,
+            "ports": [22, 53, 6010, 8080],
+            "os_name": "Linux",
+            "connections": [{"remote_ip": "10.0.2.2", "remote_port": 65441}],
+        }
+        dispatch("POST", "/api/agents/checkin", {"x-agent-token": token}, json.dumps(check).encode(), "http")
+        dispatch("POST", f"/projects/{project_id}/plan", self._auth(), b"", "http")
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("GROQ_API_KEY", None)
+            status, _headers, _page = dispatch("POST", f"/projects/{project_id}/report", self._auth(), b"", "http")
+        self.assertEqual(status, 303)
+        _status, _headers, page = dispatch("GET", f"/projects/{project_id}", self._auth(), b"", "http")
+        self.assertIn("The infrastructure report needs the AI key on this server.", page)
+        written = {
+            "placement": "existing",
+            "headline": "Use the network the client already has.",
+            "network": "Place ubuntu in the existing private subnet.",
+            "addressing": "Leave 10.40.0.0/16 unused until someone confirms it is free.",
+            "firewall": "Open 53, 6010, and 8080 only to the office.",
+            "connections": [{"from": "ubuntu", "to": "10.0.2.2:65441", "decision": "Keep it reachable from AWS."}],
+            "before_create": ["Confirm the office range does not overlap the VPC."],
+        }
+        with patch("app.service.gemini.recommend_infrastructure", return_value=written):
+            dispatch("POST", f"/projects/{project_id}/report", self._auth(), b"", "http")
+        _status, _headers, page = dispatch("GET", f"/projects/{project_id}", self._auth(), b"", "http")
+        self.assertIn("existing VPC.", page)
+        self.assertIn("Use the network the client already has.", page)
+        self.assertIn("10.0.2.2:65441", page)
+        self.assertIn("Keep it reachable from AWS.", page)
+        self.assertIn("Write it again", page)
+        dispatch("POST", f"/projects/{project_id}/plan", self._auth(), b"", "http")
+        _status, _headers, page = dispatch("GET", f"/projects/{project_id}", self._auth(), b"", "http")
+        self.assertNotIn("Use the network the client already has.", page)
+        self.assertIn("Write the infrastructure report", page)
+
+    def test_guide_answers_beside_the_migration(self):
+        _status, headers, _body = dispatch(
+            "POST",
+            "/projects",
+            self._auth(),
+            b"company=Northwind&name=Shop&region=us-east-1&account_id=123456789012",
+            "http",
+        )
+        project_id = headers["location"].rsplit("/", 1)[-1]
+        _status, _headers, page = dispatch("GET", f"/projects/{project_id}", self._auth(), b"", "http")
+        self.assertIn("This migration only. Nothing here changes AWS.", page)
+        self.assertIn("Resize the guide", page)
+        self.assertIn("Show guide", page)
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("GROQ_API_KEY", None)
+            status, headers, _body = dispatch(
+                "POST",
+                f"/projects/{project_id}/chat",
+                self._auth(),
+                b"message=What+should+I+do+next%3F",
+                "http",
+            )
+        self.assertEqual(status, 303)
+        self.assertTrue(headers["location"].endswith("#guide"))
+        _status, _headers, page = dispatch("GET", f"/projects/{project_id}", self._auth(), b"", "http")
+        self.assertIn("The guide is not available on this server.", page)
+        self.assertNotIn("What should I do next?", page)
+        with patch("app.service.gemini.guide", return_value={"text": "Run the reporter on each server, then build the plan."}):
+            dispatch(
+                "POST",
+                f"/projects/{project_id}/chat",
+                self._auth(),
+                b"message=What+should+I+do+next%3F",
+                "http",
+            )
+        _status, _headers, page = dispatch("GET", f"/projects/{project_id}", self._auth(), b"", "http")
+        self.assertIn("What should I do next?", page)
+        self.assertIn("Run the reporter on each server, then build the plan.", page)
+        self.assertNotIn("The guide is not available on this server.", page)
 
 
 if __name__ == "__main__":

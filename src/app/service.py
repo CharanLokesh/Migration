@@ -14,7 +14,18 @@ from pathlib import Path
 
 from app import aws_ops, gemini, store
 from app.aws_ops import AwsOpError
-from app.pages import access_template, delete_page, home_page, login_page, policies, project_page, stylesheet
+from app.pages import (
+    REGION_NAMES,
+    WAVE_LABEL,
+    WAVE_RUNBOOK,
+    access_template,
+    delete_page,
+    home_page,
+    login_page,
+    policies,
+    project_page,
+    stylesheet,
+)
 from app.planner import CHECKLIST, MGN_REGIONS, MIN_DISCOVERY_DAYS, build_plan, build_waves, cross_wave_links, move_server
 
 AGENT_PATH = Path(__file__).resolve().parents[1] / "agent" / "discover.py"
@@ -128,6 +139,7 @@ def _show(project_id: str, headers: dict, scheme: str) -> tuple[int, dict, str]:
         "servers": servers,
         "events": store.list_events(project_id),
         "plan": plan,
+        "infra_report": _stored_report(project),
         "network": network,
         "waves": json.loads(project.get("waves_json") or "[]"),
         "setup": _setup(project),
@@ -140,6 +152,8 @@ def _show(project_id: str, headers: dict, scheme: str) -> tuple[int, dict, str]:
         "agent_command": f"python discover.py --url {base} --token {project['token']}",
         "replication_commands": aws_ops.replication_commands(project["region"], servers),
         "localhost": host.startswith("127.") or host.startswith("localhost"),
+        "chat": _chat_messages(project),
+        "guide_error": project.get("guide_error") or "",
         "day_note": day_note,
         "sizing_hint": (
             "Peaks are in the sample."
@@ -157,6 +171,8 @@ def _act(project_id: str, action: str, body: bytes) -> tuple[int, dict, str]:
     handlers = {
         "role": _save_role,
         "plan": _build_plan,
+        "report": _write_report,
+        "chat": _chat,
         "setup": _save_setup,
         "checklist": _save_checklist,
         "approve": _approve,
@@ -165,7 +181,8 @@ def _act(project_id: str, action: str, body: bytes) -> tuple[int, dict, str]:
     if action not in handlers:
         return 404, {"content-type": "text/plain; charset=utf-8"}, "Not found"
     handlers[action](project, body)
-    return _redirect(f"/projects/{project_id}")
+    anchor = "#guide" if action == "chat" else ""
+    return _redirect(f"/projects/{project_id}{anchor}")
 
 
 def _breakage(project, message: str) -> None:
@@ -202,6 +219,207 @@ def _build_plan(project, _body: bytes) -> None:
     copyable = {server["hostname"].lower() for server in aws_ops.servers_for_replication(servers)}
     store.save_waves(project["pk"], build_waves(plan["move_groups"], copyable))
     store.add_event(project["pk"], f"Plan saved for {plan['application']}. {len(plan['move_groups'])} waves ready.")
+
+
+def _stored_report(project) -> dict | None:
+    raw = project.get("infra_report_json") or ""
+    if not raw:
+        return None
+    try:
+        report = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    return report if isinstance(report, dict) else None
+
+
+def _write_report(project, _body: bytes) -> None:
+    if project.get("stage") != "plan_ready" or not project.get("plan_json"):
+        store.set_error(project["pk"], "Build the plan before asking for an infrastructure report.")
+        return
+    report = gemini.recommend_infrastructure(
+        json.loads(project["plan_json"]),
+        project.get("company") or "",
+        project.get("region") or "",
+        _setup(project),
+    )
+    if report.get("error") == "missing_key":
+        store.set_error(project["pk"], "The infrastructure report needs the AI key on this server.")
+        return
+    if report.get("error"):
+        store.set_error(project["pk"], "The infrastructure report did not come back. Try again.")
+        return
+    store.save_infra_report(project["pk"], json.dumps(report))
+    store.add_event(project["pk"], "Infrastructure report written.")
+
+
+def _chat_messages(project) -> list[dict]:
+    try:
+        items = json.loads(project.get("chat_json") or "[]")
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(items, list):
+        return []
+    messages = []
+    for item in items:
+        if not isinstance(item, dict) or item.get("role") not in {"user", "guide"}:
+            continue
+        text = str(item.get("text") or "").strip()
+        if text:
+            messages.append({"role": item["role"], "text": text[:4000]})
+    return messages[-24:]
+
+
+def _chat(project, body: bytes) -> None:
+    question = _form(body).get("message", "").strip()[:2000]
+    history = _chat_messages(project)
+    if not question:
+        store.save_chat(project["pk"], history, "Ask a question about this migration.")
+        return
+    reply = gemini.guide(question, _migration_facts(project), history)
+    if reply.get("error") == "missing_key":
+        store.save_chat(project["pk"], history, "The guide is not available on this server.")
+        return
+    if reply.get("error") or not reply.get("text"):
+        store.save_chat(project["pk"], history, "The guide did not reply. Try again.")
+        return
+    history.append({"role": "user", "text": question})
+    history.append({"role": "guide", "text": str(reply["text"]).strip()[:3500]})
+    store.save_chat(project["pk"], history, "")
+
+
+def _migration_facts(project) -> dict:
+    """What the person can already see. Nothing about how the console is built."""
+    plan = json.loads(project["plan_json"]) if project.get("plan_json") else None
+    network = json.loads(project["network_json"]) if project.get("network_json") else None
+    setup = _setup(project)
+    servers = store.list_servers(project["pk"])
+    discovered = []
+    for server in servers:
+        ram = max(1, round(int(server.get("ram_mb") or 0) / 1024))
+        links = []
+        for link in server.get("connections") or []:
+            ip = str(link.get("remote_ip") or "")
+            if not ip:
+                continue
+            try:
+                private = ipaddress.ip_address(ip).is_private
+            except ValueError:
+                private = False
+            links.append({"to": f"{ip}:{link.get('remote_port')}", "private": private})
+        discovered.append(
+            {
+                "hostname": server.get("hostname"),
+                "os": server.get("os_name") or "",
+                "cpu": server.get("cpu"),
+                "ram_gb": ram,
+                "disk_gb": server.get("disk_gb"),
+                "ports": server.get("ports") or [],
+                "connections": links[:20],
+            }
+        )
+    shown_plan = None
+    if plan:
+        shown_plan = {
+            "application": plan.get("application"),
+            "summary": plan.get("reasoning"),
+            "sizing_note": plan.get("sizing_note"),
+            "network_shown": plan.get("network"),
+            "admin_ports_closed": plan.get("admin_ports") or [],
+            "servers": [
+                {
+                    "hostname": server.get("hostname"),
+                    "becomes": server.get("instance_type"),
+                    "disk_gb": server.get("disk_gb"),
+                    "ports": server.get("ports") or [],
+                }
+                for server in plan.get("servers") or []
+            ],
+            "move_groups": plan.get("move_groups") or [],
+            "outside_connections": plan.get("external_dependencies") or [],
+            "monthly_usd": (plan.get("cost_estimate") or {}).get("total_monthly_usd"),
+            "cost_note": (plan.get("cost_estimate") or {}).get("note"),
+        }
+    checklist = [
+        {"item": text, "confirmed": bool(setup["checklist"].get(key))}
+        for key, text in CHECKLIST
+    ]
+    waves = []
+    for wave in json.loads(project.get("waves_json") or "[]"):
+        stage = wave.get("stage") or ""
+        waves.append(
+            {
+                "name": wave.get("name"),
+                "servers": wave.get("servers") or [],
+                "stage": WAVE_LABEL.get(stage, stage),
+                "note": WAVE_RUNBOOK.get(stage, ""),
+            }
+        )
+    report = _stored_report(project) or {}
+    visible_report = {
+        key: report.get(key)
+        for key in ("placement", "headline", "network", "addressing", "firewall", "connections", "before_create")
+        if report.get(key)
+    }
+    return {
+        "client": project.get("company") or "",
+        "migration": project.get("name") or "",
+        "region": REGION_NAMES.get(project.get("region") or "", project.get("region") or ""),
+        "account_id": project.get("account_id") or "",
+        "stage": project.get("stage") or "",
+        "screen": _screen_help(project, setup, network),
+        "servers_seen": discovered,
+        "plan": shown_plan,
+        "network_choice": {
+            "mode": "existing VPC" if setup["network_mode"] == "existing" else "new VPC with public addresses",
+            "vpc_id": setup.get("vpc_id") or "",
+            "subnet_id": setup.get("subnet_id") or "",
+            "on_premises_network": setup.get("onprem_cidr") or "",
+        },
+        "network_created": (
+            {"vpc_id": network.get("vpc_id"), "subnet_id": network.get("subnet_id")}
+            if network
+            else None
+        ),
+        "checklist": checklist,
+        "role_saved": bool((project.get("role_arn") or "").strip()),
+        "waves": waves,
+        "infrastructure_report": visible_report or None,
+        "last_error": project.get("last_error") or "",
+    }
+
+
+def _screen_help(project, setup: dict, network: dict | None) -> list[str]:
+    stage = project.get("stage") or ""
+    if stage in {"created", "discovering"}:
+        return [
+            "Put the reporter on each server with the command on this screen. It checks the server in. It does not copy disks.",
+            "When a server is listed on this screen, use Build the plan.",
+        ]
+    if stage == "plan_ready":
+        lines = [
+            "Write the infrastructure report, or write it again.",
+            "Rebuild the plan after a new check-in.",
+            "Save network option. Choose a new VPC with public addresses, or the client's existing VPC and subnet.",
+            "Save checklist. All eight items are required before the network is created.",
+        ]
+        if (project.get("role_arn") or "").strip():
+            lines.append("The account is connected. Create this network is the button that creates it. Nothing exists until then.")
+        else:
+            lines.append("Save role with the role ARN from their account, then create the network. Nothing is created until then.")
+        return lines
+    lines = [
+        "Refresh reads the latest copy state.",
+        "Install the replication command shown for each operating system.",
+        "A wave can move a server to another wave before the copy is switched.",
+    ]
+    if network:
+        lines.append(
+            f"The network is already created. VPC {network.get('vpc_id')}, subnet {network.get('subnet_id')}."
+        )
+    confirmed = sum(1 for value in setup["checklist"].values() if value)
+    if confirmed < len(CHECKLIST) and not network:
+        lines.append("The checklist was not finished on the plan screen.")
+    return lines
 
 
 def _setup(project) -> dict:
