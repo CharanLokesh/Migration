@@ -11,7 +11,7 @@ import json
 import textwrap
 from pathlib import Path
 
-from app.planner import CHECKLIST, MGN_REGIONS
+from app.planner import MGN_REGIONS
 
 CSS = Path(__file__).parent / "static" / "app.css"
 
@@ -483,7 +483,6 @@ def _plan(view: dict) -> str:
       {_infra_report(view)}
       <div class="actions">{rebuild}</div>
       {_network_setup(view)}
-      {_checklist(view)}
       {action}
     </section>"""
 
@@ -582,23 +581,6 @@ def _network_setup(view: dict) -> str:
         </div>
         <p class="help">With an existing VPC, the application ports open only to the on-premises network. Replication uses private addresses, so the VPN or Direct Connect must be up before the copy starts.</p>
         <div class="actions"><button class="quiet" type="submit">Save network option</button></div>
-      </form>"""
-
-
-def _checklist(view: dict) -> str:
-    project = view["project"]
-    checked = (view.get("setup") or {}).get("checklist") or {}
-    items = "".join(
-        f'<label class="check"><input type="checkbox" name="{e(key)}" value="yes"'
-        f'{" checked" if checked.get(key) else ""}> {e(text)}</label>'
-        for key, text in CHECKLIST
-    )
-    done = sum(1 for key, _text in CHECKLIST if checked.get(key))
-    return f"""
-      <h3>Before the network is created ({done} of {len(CHECKLIST)} confirmed)</h3>
-      <form method="post" action="/projects/{e(project['pk'])}/checklist">
-        {items}
-        <div class="actions"><button class="quiet" type="submit">Save checklist</button></div>
       </form>"""
 
 

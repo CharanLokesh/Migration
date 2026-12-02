@@ -24,14 +24,10 @@ from botocore.exceptions import ClientError  # noqa: E402
 from app import aws_ops, store  # noqa: E402
 from app.aws_ops import AwsOpError  # noqa: E402
 from app.pages import access_template, policies  # noqa: E402
-from app.planner import build_plan, build_waves, cross_wave_links, move_server  # noqa: E402
+from app.planner import build_waves, cross_wave_links, move_server  # noqa: E402
 from app.service import dispatch  # noqa: E402
 
 PROJECT_ID = "abcdef012345"
-CHECK_ALL = (
-    b"static_ip=yes&domain=yes&licences=yes&certificates=yes"
-    b"&connections=yes&network=yes&backups=yes&window=yes"
-)
 
 
 def _statements(text):
@@ -291,7 +287,6 @@ class WaveFlowTests(unittest.TestCase):
             self.assertEqual(status, 200, body)
         self._post(f"/projects/{project_id}/plan")
         self._post(f"/projects/{project_id}/role", b"role_arn=arn%3Aaws%3Aiam%3A%3A210987654321%3Arole%2FMigrate-x")
-        self._post(f"/projects/{project_id}/checklist", CHECK_ALL)
         self._post(f"/projects/{project_id}/approve")
         return project_id
 
@@ -477,31 +472,6 @@ class LiftAndShiftTests(unittest.TestCase):
         ]
         found = external_connections(servers)
         self.assertEqual(found, [{"source": "app-01", "remote_ip": "10.20.1.10", "port": 389}])
-
-    def test_approve_refuses_until_checklist_is_complete(self):
-        from unittest.mock import patch
-        from app.service import dispatch as _d
-
-        with mock_aws():
-            boto3.client("dynamodb", region_name="ap-south-1").create_table(
-                TableName="migrate",
-                AttributeDefinitions=[{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "sk", "AttributeType": "S"}],
-                KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "sk", "KeyType": "RANGE"}],
-                BillingMode="PAY_PER_REQUEST",
-            )
-            cookie = _d("POST", "/login", {}, b"password=dev", "http")[1]["set-cookie"].split(";")[0]
-            auth = {"cookie": cookie, "host": "127.0.0.1:8000"}
-            _s, headers, _b = _d("POST", "/projects", auth, b"company=A&name=B&region=ap-south-1&account_id=123456789012", "http")
-            pid = headers["location"].rsplit("/", 1)[-1]
-            store.set_stage(pid, "plan_ready")
-            store.save_plan(pid, json.dumps(build_plan("A", "ap-south-1", [{"hostname": "app-01", "cpu": 2, "ram_mb": 4096, "disk_gb": 40, "ports": [443]}], 0)))
-            store.save_role(pid, "arn:aws:iam::210987654321:role/Migrate-x")
-            with patch("app.aws_ops.ensure_network") as network:
-                _d("POST", f"/projects/{pid}/checklist", auth, b"static_ip=yes", "http")
-                _d("POST", f"/projects/{pid}/approve", auth, b"", "http")
-                network.assert_not_called()
-                project = store.get_project(pid)
-                self.assertIn("still open", project["last_error"])
 
     def test_existing_vpc_setup_is_validated(self):
         with mock_aws():

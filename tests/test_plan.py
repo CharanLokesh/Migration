@@ -349,7 +349,7 @@ class PlanTests(unittest.TestCase):
         self.assertNotIn("error", report)
 
     def test_guide_replies_from_the_migration_and_hides_how_the_console_works(self):
-        payload = {"choices": [{"message": {"content": "Save the checklist, then create the network."}}]}
+        payload = {"choices": [{"message": {"content": "Save the network option, then create the network."}}]}
         seen = {}
 
         class Response:
@@ -370,7 +370,7 @@ class PlanTests(unittest.TestCase):
             "client": "Northwind",
             "migration": "Shop",
             "servers_seen": [{"hostname": "josh", "ports": [445]}],
-            "screen": ["Save checklist. All eight items are required before the network is created."],
+            "screen": ["Save network option, then create the network."],
         }
         with patch.dict(os.environ, {"GROQ_API_KEY": "test-key"}):
             with patch("app.gemini.urllib.request.urlopen", side_effect=capture):
@@ -379,7 +379,7 @@ class PlanTests(unittest.TestCase):
                     facts,
                     [{"role": "user", "text": "Earlier question"}, {"role": "guide", "text": "Earlier answer"}],
                 )
-        self.assertEqual(reply["text"], "Save the checklist, then create the network.")
+        self.assertEqual(reply["text"], "Save the network option, then create the network.")
         content = json.loads(seen["body"])["messages"]
         self.assertEqual(content[0]["role"], "system")
         self.assertIn("josh", content[0]["content"])
