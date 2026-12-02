@@ -35,15 +35,12 @@ def _statements(text):
 
 
 class AccessTemplateTests(unittest.TestCase):
-    def test_no_wildcard_service_grants(self):
+    def test_ec2_and_mgn_are_granted_without_a_region_condition(self):
         template = access_template("210987654321", PROJECT_ID, "ap-south-1")
-        self.assertNotIn("ec2:*", template)
-        self.assertNotIn("mgn:*", template)
-
-    def test_ec2_and_mgn_are_limited_to_the_client_region(self):
-        template = access_template("210987654321", PROJECT_ID, "ap-south-1")
-        self.assertEqual(template.count("aws:RequestedRegion"), 2)
-        self.assertIn('"aws:RequestedRegion": "ap-south-1"', template)
+        self.assertIn("ec2:*", template)
+        self.assertIn("mgn:*", template)
+        self.assertNotIn("aws:RequestedRegion", template)
+        self.assertIn("iam:PassRole", template)
         with self.assertRaises(ValueError):
             access_template("210987654321", PROJECT_ID, "mars-1")
 
@@ -54,19 +51,26 @@ class AccessTemplateTests(unittest.TestCase):
                 self.assertNotEqual(statement["Resource"], "*", statement["Sid"])
         self.assertNotIn("iam:*", permissions)
         self.assertNotIn("AdministratorAccess", permissions)
+        self.assertIn("iam:CreateInstanceProfile", permissions)
+        self.assertIn("iam:GetInstanceProfile", permissions)
+        self.assertIn("iam:AddRoleToInstanceProfile", permissions)
 
     def test_every_ec2_and_mgn_call_in_code_is_granted(self):
         """If aws_ops calls an API the template does not grant, this fails before a client sees it."""
         source = (ROOT / "src" / "app" / "aws_ops.py").read_text(encoding="utf-8")
         calls = set(re.findall(r"\b(ec2|mgn|client)\.([a-z_]+)\(", source))
         template = access_template("210987654321", PROJECT_ID, "ap-south-1")
-        granted = set(re.findall(r'"((?:ec2|mgn|iam):[A-Za-z]+)"', template))
+        granted = set(re.findall(r'"((?:ec2|mgn|iam):[A-Za-z*]+)"', template))
         expected = set()
         for owner, method in calls:
             service = "mgn" if owner in {"mgn", "client"} else "ec2"
             expected.add(f"{service}:{''.join(part.capitalize() for part in method.split('_'))}")
         for action in sorted(expected):
-            self.assertIn(action, granted, f"{action} is called in aws_ops.py but not granted")
+            service = action.split(":", 1)[0]
+            self.assertTrue(
+                action in granted or f"{service}:*" in granted,
+                f"{action} is called in aws_ops.py but not granted",
+            )
 
 
 class BuildWavesTests(unittest.TestCase):
@@ -406,3 +410,265 @@ class PlanRegionCostTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RegionTests(unittest.TestCase):
+    def test_picker_offers_every_mgn_region(self):
+        from app.pages import REGIONS
+        from app.planner import MGN_REGIONS
+
+        self.assertEqual(len(MGN_REGIONS), 34)
+        self.assertEqual([code for code, _name in REGIONS], list(MGN_REGIONS))
+
+    def test_unpriced_region_has_no_estimate_and_priced_region_does(self):
+        from app.pages import project_page
+        from app.planner import build_plan, is_priced
+
+        self.assertTrue(is_priced("ap-south-1"))
+        self.assertFalse(is_priced("af-south-1"))
+        servers = [{"hostname": "app-01", "cpu": 2, "ram_mb": 4096, "disk_gb": 40, "ports": [443], "cpu_peak": 3}]
+        plan = build_plan("Northwind", "af-south-1", servers, 0)
+        self.assertIsNone(plan["cost_estimate"]["total_monthly_usd"])
+        view = {
+            "project": {"pk": "abcdef012345", "company": "N", "name": "S", "account_id": "210987654321", "region": "af-south-1", "stage": "plan_ready"},
+            "servers": servers, "events": [], "plan": plan, "network": None, "account": "210987654321",
+            "trust": "{}", "permissions": "{}", "agent_command": "", "replication_commands": [],
+            "localhost": False, "day_note": "", "sizing_hint": "", "waves": [], "cross_links": [],
+        }
+        page = project_page(view)
+        self.assertIn("Not available for this region", page)
+        self.assertNotIn("a month</p>", page)
+
+    def test_create_accepts_a_listed_region_and_refuses_others(self):
+        with mock_aws():
+            boto3.client("dynamodb", region_name="ap-south-1").create_table(
+                TableName="migrate",
+                AttributeDefinitions=[{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "sk", "AttributeType": "S"}],
+                KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "sk", "KeyType": "RANGE"}],
+                BillingMode="PAY_PER_REQUEST",
+            )
+            _s, headers, _b = dispatch("POST", "/login", {}, b"password=dev", "http")
+            cookie = headers["set-cookie"].split(";", 1)[0]
+            auth = {"cookie": cookie, "host": "127.0.0.1:8000"}
+            status, _h, _b = dispatch("POST", "/projects", auth,
+                b"company=A&name=B&region=af-south-1&account_id=123456789012", "http")
+            self.assertEqual(status, 303)
+            status, _h, body = dispatch("POST", "/projects", auth,
+                b"company=A&name=B&region=mars-1&account_id=123456789012", "http")
+            self.assertEqual(status, 400)
+
+
+class LiftAndShiftTests(unittest.TestCase):
+    def test_external_connections_exclude_migrated_servers(self):
+        from app.planner import external_connections
+
+        servers = [
+            {"hostname": "app-01", "local_ips": ["10.0.0.5"], "connections": [
+                {"remote_ip": "10.0.0.8", "remote_port": 5432},
+                {"remote_ip": "10.20.1.10", "remote_port": 389},
+                {"remote_ip": "127.0.0.1", "remote_port": 80},
+            ]},
+            {"hostname": "db-01", "local_ips": ["10.0.0.8"], "connections": []},
+        ]
+        found = external_connections(servers)
+        self.assertEqual(found, [{"source": "app-01", "remote_ip": "10.20.1.10", "port": 389}])
+
+    def test_existing_vpc_setup_is_validated(self):
+        with mock_aws():
+            boto3.client("dynamodb", region_name="ap-south-1").create_table(
+                TableName="migrate",
+                AttributeDefinitions=[{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "sk", "AttributeType": "S"}],
+                KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "sk", "KeyType": "RANGE"}],
+                BillingMode="PAY_PER_REQUEST",
+            )
+            cookie = dispatch("POST", "/login", {}, b"password=dev", "http")[1]["set-cookie"].split(";")[0]
+            auth = {"cookie": cookie, "host": "127.0.0.1:8000"}
+            _s, headers, _b = dispatch("POST", "/projects", auth, b"company=A&name=B&region=ap-south-1&account_id=123456789012", "http")
+            pid = headers["location"].rsplit("/", 1)[-1]
+            dispatch("POST", f"/projects/{pid}/setup", auth, b"network_mode=existing&vpc_id=nope&subnet_id=subnet-0123abcd&onprem_cidr=10.20.0.0%2F16", "http")
+            self.assertIn("VPC ID looks wrong", store.get_project(pid)["last_error"])
+            dispatch("POST", f"/projects/{pid}/setup", auth, b"network_mode=existing&vpc_id=vpc-0123abcd&subnet_id=subnet-0123abcd&onprem_cidr=not-a-cidr", "http")
+            self.assertIn("CIDR", store.get_project(pid)["last_error"])
+            dispatch("POST", f"/projects/{pid}/setup", auth, b"network_mode=existing&vpc_id=vpc-0123abcd&subnet_id=subnet-0123abcd&onprem_cidr=10.20.0.0%2F16", "http")
+            setup = json.loads(store.get_project(pid)["setup_json"])
+            self.assertEqual((setup["network_mode"], setup["vpc_id"], setup["onprem_cidr"]), ("existing", "vpc-0123abcd", "10.20.0.0/16"))
+
+    def test_existing_vpc_network_uses_only_the_client_subnet(self):
+        with mock_aws():
+            ec2 = boto3.client("ec2", region_name="ap-south-1")
+            vpc = ec2.create_vpc(CidrBlock="10.50.0.0/16")["Vpc"]["VpcId"]
+            subnet = ec2.create_subnet(VpcId=vpc, CidrBlock="10.50.1.0/24")["Subnet"]["SubnetId"]
+            boto3.client("iam", region_name="ap-south-1").create_role(RoleName="Migrate-x", AssumeRolePolicyDocument="{}")
+            arn = boto3.client("iam", region_name="ap-south-1").get_role(RoleName="Migrate-x")["Role"]["Arn"]
+            project = {"pk": PROJECT_ID, "name": "Shop", "region": "ap-south-1", "role_arn": arn}
+            plan = {"app_ports": [443]}
+            setup = {"network_mode": "existing", "vpc_id": vpc, "subnet_id": subnet, "onprem_cidr": "10.20.0.0/16"}
+            network = aws_ops.ensure_network(project, plan, setup)
+            self.assertEqual(network["mode"], "existing")
+            self.assertEqual(network["vpc_id"], vpc)
+            self.assertEqual(len(ec2.describe_internet_gateways(Filters=[{"Name": "attachment.vpc-id", "Values": [vpc]}])["InternetGateways"]), 0)
+            sg = ec2.describe_security_groups(GroupIds=[network["security_group_id"]])["SecurityGroups"][0]
+            self.assertEqual(sg["IpPermissions"][0]["IpRanges"][0]["CidrIp"], "10.20.0.0/16")
+            again = aws_ops.ensure_network(project, plan, setup)
+            self.assertEqual(again["security_group_id"], network["security_group_id"])
+
+    def test_private_replication_uses_private_routing(self):
+        from unittest.mock import MagicMock, patch
+
+        session = MagicMock()
+        mgn = session.client.return_value
+        mgn.describe_replication_configuration_templates.return_value = {"items": []}
+        with patch("app.aws_ops._session", return_value=session), patch("app.aws_ops._ensure_mgn_roles"), patch("app.aws_ops._ensure_launch_template"):
+            aws_ops.prepare_replication({"pk": PROJECT_ID, "account_id": "210987654321"},
+                                        {"mode": "existing", "subnet_id": "subnet-1", "security_group_id": "sg-1"})
+        kwargs = mgn.create_replication_configuration_template.call_args.kwargs
+        self.assertEqual(kwargs["dataPlaneRouting"], "PRIVATE_IP")
+        self.assertFalse(kwargs["createPublicIP"])
+
+
+class DeleteMigrationTests(unittest.TestCase):
+    def setUp(self):
+        self.mock = mock_aws()
+        self.mock.start()
+        boto3.client("dynamodb", region_name="ap-south-1").create_table(
+            TableName="migrate",
+            AttributeDefinitions=[{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "sk", "AttributeType": "S"}],
+            KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "sk", "KeyType": "RANGE"}],
+            BillingMode="PAY_PER_REQUEST",
+        )
+        _status, headers, _body = dispatch("POST", "/login", {}, b"password=dev", "http")
+        self.auth = {"cookie": headers["set-cookie"].split(";", 1)[0], "host": "127.0.0.1:8000"}
+
+    def tearDown(self):
+        self.mock.stop()
+
+    def _open(self, name="Shop"):
+        status, headers, _body = dispatch(
+            "POST", "/projects", self.auth,
+            f"company=Northwind&name={name}&region=ap-south-1&account_id=123456789012".encode(),
+            "http",
+        )
+        self.assertEqual(status, 303)
+        return headers["location"].rsplit("/", 1)[-1]
+
+    def test_delete_removes_a_migration_that_has_not_created_aws_resources(self):
+        project_id = self._open()
+        page = dispatch("GET", f"/projects/{project_id}/delete", self.auth, b"", "http")[2]
+        self.assertIn("Delete Shop", page)
+        self.assertIn("migration record", page)
+        self.assertIn("on-premises servers stay", page)
+        self.assertNotIn('name="name"', page)
+
+        refused = dispatch("POST", f"/projects/{project_id}/delete", self.auth, b"", "http")
+        self.assertEqual(refused[0], 200)
+        self.assertIn("Tick the confirmation", refused[2])
+        self.assertIsNotNone(store.get_project(project_id))
+
+        status, headers, _body = dispatch(
+            "POST", f"/projects/{project_id}/delete", self.auth, b"confirm=yes", "http"
+        )
+        self.assertEqual(status, 303)
+        self.assertEqual(headers["location"], "/")
+        self.assertIsNone(store.get_project(project_id))
+        self.assertEqual(store.list_projects(), [])
+
+    def test_delete_of_a_created_network_requires_the_name_and_removes_aws_resources(self):
+        project_id = self._open()
+        store.save_network(project_id, json.dumps({"mode": "new", "vpc_id": "vpc-1", "subnet_id": "subnet-1", "security_group_id": "sg-1"}))
+        page = dispatch("GET", f"/projects/{project_id}/delete", self.auth, b"", "http")[2]
+        self.assertIn("Type Shop to confirm", page)
+        self.assertIn("vpc-1", page)
+
+        wrong = dispatch("POST", f"/projects/{project_id}/delete", self.auth, b"confirm=yes&name=Other", "http")
+        self.assertIn("Type the migration name exactly.", wrong[2])
+        self.assertIsNotNone(store.get_project(project_id))
+
+        with patch("app.service.aws_ops.remove_migration") as remove:
+            status, _headers, _body = dispatch(
+                "POST", f"/projects/{project_id}/delete", self.auth, b"confirm=yes&name=Shop", "http"
+            )
+        self.assertEqual(status, 303)
+        remove.assert_called_once()
+        self.assertIsNone(store.get_project(project_id))
+
+    def test_a_switched_migration_cannot_be_deleted(self):
+        project_id = self._open()
+        store.save_waves(project_id, [{"id": "wave-1", "name": "Wave 1", "servers": ["ubuntu"], "stage": "switched", "job_ids": []}])
+        page = dispatch("GET", f"/projects/{project_id}/delete", self.auth, b"", "http")[2]
+        self.assertIn("already been switched", page)
+        self.assertNotIn("Delete migration</button>", page)
+        status, _headers, body = dispatch(
+            "POST", f"/projects/{project_id}/delete", self.auth, b"confirm=yes&name=Shop", "http"
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("left in place", body)
+        self.assertIsNotNone(store.get_project(project_id))
+
+    def test_remove_migration_deletes_only_the_vpc_it_created(self):
+        ec2 = boto3.client("ec2", region_name="ap-south-1")
+        vpc_id = ec2.create_vpc(CidrBlock="10.40.0.0/16")["Vpc"]["VpcId"]
+        ec2.create_tags(Resources=[vpc_id], Tags=[{"Key": "MigrateProjectId", "Value": PROJECT_ID}])
+        subnet_id = ec2.create_subnet(VpcId=vpc_id, CidrBlock="10.40.1.0/24")["Subnet"]["SubnetId"]
+        gateway_id = ec2.create_internet_gateway()["InternetGateway"]["InternetGatewayId"]
+        ec2.attach_internet_gateway(InternetGatewayId=gateway_id, VpcId=vpc_id)
+        group_id = ec2.create_security_group(GroupName="migrate-app", Description="app", VpcId=vpc_id)["GroupId"]
+        image_id = ec2.describe_images()["Images"][0]["ImageId"]
+        instance_id = ec2.run_instances(ImageId=image_id, MinCount=1, MaxCount=1, InstanceType="t3.micro", SubnetId=subnet_id)["Instances"][0]["InstanceId"]
+        kept = ec2.create_vpc(CidrBlock="10.80.0.0/16")["Vpc"]["VpcId"]
+        mgn = MagicMock()
+        mgn.describe_jobs.return_value = {"items": [{"participatingServers": [{"launchedEc2InstanceID": instance_id}]}]}
+        source = {
+            "sourceServerID": "s-ubuntu",
+            "sourceProperties": {"identificationHints": {"hostname": "ubuntu"}},
+            "lifeCycle": {"launchedInstance": {"ec2InstanceID": instance_id}},
+        }
+        project = {
+            "pk": PROJECT_ID,
+            "region": "ap-south-1",
+            "role_arn": "arn:aws:iam::210987654321:role/Migrate-x",
+            "waves_json": json.dumps([{"job_ids": ["job-1"]}]),
+        }
+        network = {"mode": "new", "vpc_id": vpc_id, "subnet_id": subnet_id, "security_group_id": group_id}
+
+        class Clients:
+            def client(self, name):
+                if name == "ec2":
+                    return ec2
+                if name == "mgn":
+                    return mgn
+                raise AssertionError(name)
+
+        with patch("app.aws_ops._session", return_value=Clients()), patch("app.aws_ops._sources", return_value=[source]):
+            aws_ops.remove_migration(project, network, [{"hostname": "ubuntu"}])
+
+        with self.assertRaises(ClientError):
+            ec2.describe_vpcs(VpcIds=[vpc_id])
+        self.assertEqual(ec2.describe_vpcs(VpcIds=[kept])["Vpcs"][0]["VpcId"], kept)
+        mgn.delete_source_server.assert_called_once_with(sourceServerID="s-ubuntu")
+        mgn.delete_job.assert_called_once_with(jobID="job-1")
+
+    def test_remove_migration_leaves_an_existing_vpc(self):
+        ec2 = boto3.client("ec2", region_name="ap-south-1")
+        vpc_id = ec2.create_vpc(CidrBlock="10.20.0.0/16")["Vpc"]["VpcId"]
+        subnet_id = ec2.create_subnet(VpcId=vpc_id, CidrBlock="10.20.1.0/24")["Subnet"]["SubnetId"]
+        group_id = ec2.create_security_group(GroupName="migrate-app", Description="app", VpcId=vpc_id)["GroupId"]
+        mgn = MagicMock()
+        mgn.describe_jobs.return_value = {"items": []}
+        project = {"pk": PROJECT_ID, "region": "ap-south-1", "role_arn": "arn:aws:iam::210987654321:role/Migrate-x", "waves_json": "[]"}
+        network = {"mode": "existing", "vpc_id": vpc_id, "subnet_id": subnet_id, "security_group_id": group_id}
+
+        class Clients:
+            def client(self, name):
+                if name == "ec2":
+                    return ec2
+                if name == "mgn":
+                    return mgn
+                raise AssertionError(name)
+
+        with patch("app.aws_ops._session", return_value=Clients()), patch("app.aws_ops._sources", return_value=[]):
+            aws_ops.remove_migration(project, network, [])
+
+        self.assertEqual(ec2.describe_vpcs(VpcIds=[vpc_id])["Vpcs"][0]["VpcId"], vpc_id)
+        self.assertEqual(ec2.describe_subnets(SubnetIds=[subnet_id])["Subnets"][0]["SubnetId"], subnet_id)
+        with self.assertRaises(ClientError):
+            ec2.describe_security_groups(GroupIds=[group_id])

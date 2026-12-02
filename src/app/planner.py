@@ -51,10 +51,25 @@ def recommend_instance(cpu: int, ram_mb: int) -> str:
     return INSTANCE_TYPES[-1][0]
 
 
+# Regions where AWS Application Migration Service is offered, from the AWS SDK endpoint data.
+MGN_REGIONS = (
+    "af-south-1", "ap-east-1", "ap-east-2", "ap-northeast-1", "ap-northeast-2", "ap-northeast-3",
+    "ap-south-1", "ap-south-2", "ap-southeast-1", "ap-southeast-2", "ap-southeast-3", "ap-southeast-4",
+    "ap-southeast-5", "ap-southeast-6", "ap-southeast-7", "ca-central-1", "ca-west-1", "eu-central-1",
+    "eu-central-2", "eu-north-1", "eu-south-1", "eu-south-2", "eu-west-1", "eu-west-2", "eu-west-3",
+    "il-central-1", "me-central-1", "me-south-1", "mx-central-1", "sa-east-1", "us-east-1", "us-east-2",
+    "us-west-1", "us-west-2",
+)
+
+
+def is_priced(region: str) -> bool:
+    """A region gets a cost estimate only when its price factor has been entered."""
+    return region in _REGION_FACTOR
+
+
 def monthly_compute_usd(instance_type: str, region: str) -> float:
     hourly = _HOURLY_US_EAST.get(instance_type, 0)
-    factor = _REGION_FACTOR.get(region, 1.0)
-    return round(hourly * factor * HOURS_PER_MONTH, 2)
+    return round(hourly * _REGION_FACTOR[region] * HOURS_PER_MONTH, 2)
 
 
 def _find(parent: dict[str, str], name: str) -> str:
@@ -119,6 +134,14 @@ def _dependencies(servers: list[dict]) -> tuple[list[dict], list[dict]]:
 
 
 def _costs(region: str, planned: list[dict]) -> dict:
+    if not is_priced(region):
+        return {
+            "currency": "USD",
+            "region": region,
+            "servers": [],
+            "total_monthly_usd": None,
+            "note": "No price data for this region yet, so no estimate is shown. Use a priced region to compare costs.",
+        }
     rows = []
     for server in planned:
         compute = monthly_compute_usd(server["instance_type"], region)
@@ -146,6 +169,31 @@ def _costs(region: str, planned: list[dict]) -> dict:
             "MGN replication staging is free for 90 days, about 2,160 hours, per server."
         ),
     }
+
+
+def external_connections(servers: list[dict]) -> list[dict]:
+    """Connections to addresses that are not servers in this migration.
+
+    This can include internet services as well as on-premises systems, so each one is for a person to judge.
+    """
+    owned = {str(ip) for server in servers for ip in server.get("local_ips") or []}
+    seen = set()
+    found = []
+    for server in servers:
+        source = server["hostname"].lower()
+        for link in server.get("connections") or []:
+            remote = str(link.get("remote_ip") or "")
+            if not remote or remote in owned or remote in {"127.0.0.1", "::1"}:
+                continue
+            try:
+                port = int(link.get("remote_port"))
+            except (TypeError, ValueError):
+                continue
+            key = (source, remote, port)
+            if key not in seen:
+                seen.add(key)
+                found.append({"source": source, "remote_ip": remote, "port": port})
+    return sorted(found, key=lambda item: (item["source"], item["remote_ip"], item["port"]))
 
 
 def build_plan(company: str, region: str, servers: list[dict], discovery_days: float) -> dict:
@@ -209,6 +257,7 @@ def build_plan(company: str, region: str, servers: list[dict], discovery_days: f
             for name in sorted(_REGION_FACTOR)
         ],
         "blockers": blockers,
+        "external_dependencies": external_connections(servers),
     }
 
 

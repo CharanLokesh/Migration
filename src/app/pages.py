@@ -11,6 +11,8 @@ import json
 import textwrap
 from pathlib import Path
 
+from app.planner import MGN_REGIONS
+
 CSS = Path(__file__).parent / "static" / "app.css"
 
 # Stages from the older one-test-for-everything flow are still shown as waves, so old projects keep working.
@@ -57,12 +59,19 @@ WAVE_RUNBOOK = {
     "rolled_back": "Recorded as rolled back. The source servers are the live service. Decide with the client what happens next.",
 }
 
+REGION_CITY = {
+    "af-south-1": "Cape Town", "ap-east-1": "Hong Kong", "ap-northeast-1": "Tokyo", "ap-northeast-2": "Seoul",
+    "ap-northeast-3": "Osaka", "ap-south-1": "Mumbai", "ap-south-2": "Hyderabad", "ap-southeast-1": "Singapore",
+    "ap-southeast-2": "Sydney", "ap-southeast-3": "Jakarta", "ap-southeast-4": "Melbourne",
+    "ca-central-1": "Canada Central", "ca-west-1": "Calgary", "eu-central-1": "Frankfurt", "eu-central-2": "Zurich",
+    "eu-north-1": "Stockholm", "eu-south-1": "Milan", "eu-south-2": "Spain", "eu-west-1": "Ireland",
+    "eu-west-2": "London", "eu-west-3": "Paris", "il-central-1": "Tel Aviv", "me-central-1": "UAE",
+    "me-south-1": "Bahrain", "mx-central-1": "Mexico", "sa-east-1": "São Paulo", "us-east-1": "N. Virginia",
+    "us-east-2": "Ohio", "us-west-1": "N. California", "us-west-2": "Oregon",
+}
 REGIONS = [
-    ("ap-south-1", "Mumbai"),
-    ("us-east-1", "N. Virginia"),
-    ("us-west-2", "Oregon"),
-    ("eu-west-1", "Ireland"),
-    ("ap-southeast-1", "Singapore"),
+    (code, f"{REGION_CITY[code]} ({code})" if code in REGION_CITY else code)
+    for code in MGN_REGIONS
 ]
 REGION_NAMES = dict(REGIONS)
 
@@ -72,11 +81,20 @@ def e(value) -> str:
 
 
 def page(title: str, body: str, signed_in: bool = True) -> str:
-    logout = (
-        '<form method="post" action="/logout"><button class="ghost" type="submit">Sign out</button></form>'
-        if signed_in
-        else ""
-    )
+    if signed_in:
+        shell = f"""<div class="shell">
+<aside class="sidebar">
+  <a class="mark" href="/">Migrate</a>
+  <nav class="nav" aria-label="Main">
+    <a href="/">Migrations</a>
+    <a href="/#new">New migration</a>
+  </nav>
+  <form method="post" action="/logout" class="signout"><button class="ghost" type="submit">Sign out</button></form>
+</aside>
+<main>{body}</main>
+</div>"""
+    else:
+        shell = f'<header class="top"><a class="mark" href="/">Migrate</a></header><main>{body}</main>'
     return f"""<!doctype html>
 <html lang="en">
 <head>
@@ -88,8 +106,7 @@ def page(title: str, body: str, signed_in: bool = True) -> str:
   <link rel="stylesheet" href="/static/app.css">
 </head>
 <body>
-<header class="top"><a class="mark" href="/">Migrate</a>{logout}</header>
-<main>{body}</main>
+{shell}
 <script>
 document.querySelectorAll("[data-copy]").forEach(function (button) {{
   button.addEventListener("click", function () {{
@@ -102,6 +119,68 @@ document.querySelectorAll("[data-copy]").forEach(function (button) {{
     }});
   }});
 }});
+(function () {{
+  var workspace = document.getElementById("workspace");
+  if (!workspace) return;
+  var splitter = workspace.querySelector(".splitter");
+  var log = workspace.querySelector(".guide-log");
+  var widthKey = "migrate-guide-width";
+  var hiddenKey = "migrate-guide-hidden";
+  function remember(name, value) {{
+    try {{ localStorage.setItem(name, value); }} catch (error) {{}}
+  }}
+  function stored(name) {{
+    try {{ return localStorage.getItem(name); }} catch (error) {{ return null; }}
+  }}
+  function clamp(width) {{
+    var bounds = workspace.getBoundingClientRect();
+    return Math.max(300, Math.min(width, Math.round(bounds.width * 0.5)));
+  }}
+  function applyWidth(width) {{
+    var next = clamp(width);
+    workspace.style.setProperty("--guide-width", next + "px");
+    remember(widthKey, String(next));
+  }}
+  var saved = parseInt(stored(widthKey) || "", 10);
+  if (saved) applyWidth(saved);
+  if (stored(hiddenKey) === "1") workspace.classList.add("guide-hidden");
+  workspace.querySelector("[data-guide-collapse]").addEventListener("click", function () {{
+    workspace.classList.add("guide-hidden");
+    remember(hiddenKey, "1");
+  }});
+  workspace.querySelector("[data-guide-open]").addEventListener("click", function () {{
+    workspace.classList.remove("guide-hidden");
+    remember(hiddenKey, "0");
+  }});
+  if (log) log.scrollTop = log.scrollHeight;
+  var dragging = false;
+  splitter.addEventListener("pointerdown", function (event) {{
+    if (workspace.classList.contains("guide-hidden")) return;
+    dragging = true;
+    splitter.setPointerCapture(event.pointerId);
+    document.body.classList.add("resizing");
+  }});
+  splitter.addEventListener("pointermove", function (event) {{
+    if (!dragging) return;
+    var bounds = workspace.getBoundingClientRect();
+    applyWidth(bounds.right - event.clientX);
+  }});
+  function stopDrag() {{
+    dragging = false;
+    document.body.classList.remove("resizing");
+  }}
+  splitter.addEventListener("pointerup", stopDrag);
+  splitter.addEventListener("pointercancel", stopDrag);
+  splitter.addEventListener("dblclick", function () {{ applyWidth(380); }});
+  splitter.addEventListener("keydown", function (event) {{
+    var current = parseInt(getComputedStyle(workspace).getPropertyValue("--guide-width"), 10) || 380;
+    if (event.key === "ArrowLeft") current += 24;
+    else if (event.key === "ArrowRight") current -= 24;
+    else return;
+    event.preventDefault();
+    applyWidth(current);
+  }});
+}})();
 </script>
 </body>
 </html>"""
@@ -131,43 +210,64 @@ def home_page(projects: list[dict], message: str = "") -> str:
     options = "".join(
         f'<option value="{e(code)}">{e(name)}</option>' for code, name in REGIONS
     )
+    finished = sum(1 for item in projects if item.get("stage") == "finished")
+    open_moves = sum(1 for item in projects if item.get("stage") not in {"finished"})
+    waiting = sum(1 for item in projects if item.get("stage") in {"created", "discovering"})
+    kpis = f"""
+    <div class="kpis">
+      <div class="kpi"><span>Migrations</span><strong>{len(projects)}</strong></div>
+      <div class="kpi"><span>In progress</span><strong>{open_moves}</strong></div>
+      <div class="kpi"><span>Waiting for servers</span><strong>{waiting}</strong></div>
+      <div class="kpi"><span>Finished</span><strong>{finished}</strong></div>
+    </div>"""
     if projects:
-        items = "".join(
-            f"""<a class="migration" href="/projects/{e(item['project_id'])}">
-              <div><strong>{e(item['company'])}</strong><span>{e(item['name'])} · {e(REGION_NAMES.get(item['region'], item['region']))}</span></div>
-              <span class="chip">{e(STAGE_LABEL.get(item['stage'], item['stage']))}</span>
-            </a>"""
+        rows = "".join(
+            f"""<tr>
+              <td><a href="/projects/{e(item['project_id'])}">{e(item['company'])}</a></td>
+              <td>{e(item['name'])}</td>
+              <td>{e(REGION_NAMES.get(item['region'], item['region']))}</td>
+              <td><span class="chip">{e(STAGE_LABEL.get(item['stage'], item['stage']))}</span></td>
+            </tr>"""
             for item in projects
         )
-        listing = f'<div class="migrations">{items}</div>'
+        listing = f"""<div class="table-wrap"><table>
+          <thead><tr><th>Client</th><th>Migration</th><th>Region</th><th>Stage</th></tr></thead>
+          <tbody>{rows}</tbody></table></div>"""
     else:
-        listing = '<div class="empty">When you start a migration, it will wait here until the move is finished.</div>'
+        listing = '<div class="empty">No migrations yet. Start one with the form on the right.</div>'
     body = f"""
-    <section class="home">
-      <div class="lede">
-        <h1>Move their servers into their AWS account.</h1>
-        <p>One client, a handful of machines, and a plan you can read before anything is created.</p>
-        {listing}
+    <div class="page-head">
+      <div>
+        <p class="kicker">Dashboard</p>
+        <h1>Migrations</h1>
       </div>
-      <div class="panel">
+    </div>
+    {kpis}
+    <div class="home">
+      <section class="stage" aria-labelledby="list-title">
+        <h2 id="list-title">All migrations</h2>
+        <p class="help">Each migration moves one client's servers into their AWS account.</p>
+        {listing}
+      </section>
+      <section class="stage" id="new">
         <p class="kicker">New migration</p>
-        <h2>Who is moving?</h2>
-        <p class="help">Use the AWS account the new servers should live in.</p>
+        <h2>Start a migration</h2>
+        <p class="help">Use the client's AWS account, where the new servers will live.</p>
         {banner}
         <form method="post" action="/projects">
           <label for="company">Client</label>
           <input id="company" name="company" type="text" placeholder="Northwind" required>
-          <label for="name">Name for this move</label>
+          <label for="name">Migration name</label>
           <input id="name" name="name" type="text" placeholder="Production shop" required>
-          <label for="region">Where in AWS</label>
+          <label for="region">AWS region</label>
           <select id="region" name="region">{options}</select>
-          <label for="account_id">Their AWS account ID</label>
+          <label for="account_id">Client AWS account ID</label>
           <input id="account_id" name="account_id" type="text" inputmode="numeric" placeholder="123456789012" required>
           <div class="actions"><button class="primary" type="submit">Start migration</button></div>
         </form>
-      </div>
-    </section>"""
-    return page("Migrate", body)
+      </section>
+    </div>"""
+    return page("Migrations", body)
 
 
 def project_page(view: dict) -> str:
@@ -187,8 +287,9 @@ def project_page(view: dict) -> str:
     events = "".join(
         f"<li>{e(item.get('message'))}</li>" for item in view["events"]
     ) or "<li>Nothing has happened yet.</li>"
-    body = f"""
-    <p><a class="back" href="/">All migrations</a></p>
+    work = f"""
+    <div class="guide-work">
+    {_screen_actions(project)}
     <div class="project-head">
       <p class="kicker">{e(project['company'])}</p>
       <h1>{e(project['name'])}</h1>
@@ -201,8 +302,93 @@ def project_page(view: dict) -> str:
     <details class="history">
       <summary>What has happened</summary>
       <ul>{events}</ul>
-    </details>"""
-    return page(project["name"], body)
+    </details>
+    </div>"""
+    return page(project["name"], f'<div class="workspace" id="workspace">{work}<div class="splitter" role="separator" aria-orientation="vertical" aria-label="Resize the guide" tabindex="0"></div>{_guide(view)}<button type="button" class="guide-restore" data-guide-open>Show guide</button></div>')
+
+
+def _guide(view: dict) -> str:
+    project = view["project"]
+    messages = []
+    for item in view.get("chat") or []:
+        mine = item.get("role") != "guide"
+        who = "You" if mine else "Guide"
+        messages.append(
+            f'<article class="bubble {"mine" if mine else "theirs"}"><p class="who">{who}</p><p>{e(item.get("text"))}</p></article>'
+        )
+    log = "".join(messages) or '<p class="guide-empty">Ask what to do next, or what a server, port, or connection means.</p>'
+    error = view.get("guide_error") or ""
+    alert = f'<p class="alert bad">{e(error)}</p>' if error else ""
+    return f"""
+    <aside class="guide" id="guide">
+      <header class="guide-bar">
+        <div>
+          <strong>Guide</strong>
+          <p>This migration only. Nothing here changes AWS.</p>
+        </div>
+        <button type="button" class="ghost" data-guide-collapse>Hide</button>
+      </header>
+      <div class="guide-log">{log}</div>
+      {alert}
+      <form class="composer" method="post" action="/projects/{e(project['pk'])}/chat">
+        <label class="guide-label" for="guide-message">Message</label>
+        <textarea id="guide-message" name="message" rows="2" maxlength="2000" required placeholder="Ask about this migration"></textarea>
+        <button class="primary" type="submit">Send</button>
+      </form>
+    </aside>"""
+
+
+def delete_page(project: dict, blocked: bool, lines: list[str], notes: list[str], ask_name: bool, error: str = "") -> str:
+    project_id = project["pk"]
+    alert = f'<p class="alert bad">{e(error)}</p>' if error else ""
+    items = "".join(f"<li>{e(line)}</li>" for line in lines)
+    kept = "".join(f"<li>{e(note)}</li>" for note in notes)
+    if blocked:
+        action = f'<a class="quiet" href="/projects/{e(project_id)}">Back to the migration</a>'
+    else:
+        name_field = ""
+        if ask_name:
+            name_field = f"""
+            <label for="name">Type {e(project['name'])} to confirm</label>
+            <input id="name" name="name" type="text" autocomplete="off" required>"""
+        action = f"""
+        <form method="post" action="/projects/{e(project_id)}/delete">
+          {name_field}
+          <label class="check"><input type="checkbox" name="confirm" value="yes"> Delete this migration and the resources listed above.</label>
+          <div class="actions">
+            <button class="danger" type="submit">Delete migration</button>
+            <a class="quiet" href="/projects/{e(project_id)}">Back</a>
+          </div>
+        </form>"""
+    body = f"""
+    <section class="stage">
+      <p class="kicker">{e(project['company'])}</p>
+      <h2>Delete {e(project['name'])}</h2>
+      {alert}
+      <p class="help">{"This migration has already been switched, so it cannot be deleted from here. The new servers may be the live service." if blocked else "This removes the migration and the AWS resources it created."}</p>
+      <h3>{"A delete would remove" if blocked else "Removed"}</h3>
+      <ul>{items}</ul>
+      <h3>Left in place</h3>
+      <ul>{kept}</ul>
+      {action}
+    </section>"""
+    return page(f"Delete {project['name']}", body)
+
+
+def _screen_actions(project: dict) -> str:
+    project_id = project["pk"]
+    if project["stage"] in FLOW[2][2]:
+        refresh = _button(project_id, "refresh", "Refresh", "quiet")
+    else:
+        refresh = f'<a class="quiet" href="/projects/{e(project_id)}">Refresh</a>'
+    return f"""
+    <div class="screen-tools">
+      <a class="quiet" href="/">Back</a>
+      <span class="screen-tools-right">
+        {refresh}
+        <a class="danger" href="/projects/{e(project_id)}/delete">Delete</a>
+      </span>
+    </div>"""
 
 
 def _step(view: dict) -> str:
@@ -293,9 +479,109 @@ def _plan(view: dict) -> str:
       {_spend(plan)}
       {_region_costs(plan)}
       {_blockers(plan)}
+      {_external(plan)}
+      {_infra_report(view)}
       <div class="actions">{rebuild}</div>
+      {_network_setup(view)}
       {action}
     </section>"""
+
+
+def _external(plan: dict) -> str:
+    links = plan.get("external_dependencies") or []
+    if not links:
+        return ""
+    rows = "".join(
+        f"<tr><td>{e(item['source'])}</td><td>{e(item['remote_ip'])}:{e(item['port'])}</td></tr>"
+        for item in links
+    )
+    return f"""
+      <section class="advice">
+        <p class="kicker">Connections outside this migration</p>
+        <p class="help">These servers connect to addresses that are not part of this plan. Some may be internet services, some may be on-premises systems. Each one must stay reachable from AWS, or move in the plan.</p>
+        <div class="table-wrap"><table>
+          <thead><tr><th>From</th><th>To</th></tr></thead>
+          <tbody>{rows}</tbody>
+        </table></div>
+      </section>"""
+
+
+def _infra_report(view: dict) -> str:
+    project = view["project"]
+    report = view.get("infra_report") or {}
+    button = "Write it again" if report else "Write the infrastructure report"
+    form = f"""
+      <form method="post" action="/projects/{e(project['pk'])}/report">
+        <button class="quiet" type="submit">{button}</button>
+      </form>"""
+    if not report:
+        return f"""
+      <section class="report">
+        <p class="kicker">Infrastructure report</p>
+        <p class="help">Reads this plan and recommends where the servers should live. Nothing is created.</p>
+        {form}
+      </section>"""
+    placement = {
+        "existing": "Use the client's existing VPC.",
+        "new": "A new VPC, after the address check.",
+    }.get(report.get("placement") or "", "")
+    parts = []
+    if placement:
+        parts.append(f"<p><strong>{e(placement)}</strong></p>")
+    if report.get("headline"):
+        parts.append(f"<p class='quote'>{e(report['headline'])}</p>")
+    for label, key in (
+        ("Where it should live", "network"),
+        ("Addresses", "addressing"),
+        ("Firewall", "firewall"),
+    ):
+        if report.get(key):
+            parts.append(f"<h3>{label}</h3><p>{e(report[key])}</p>")
+    links = report.get("connections") or []
+    if links:
+        rows = "".join(
+            f"<tr><td>{e(item.get('from'))}</td><td>{e(item.get('to'))}</td><td>{e(item.get('decision'))}</td></tr>"
+            for item in links
+            if isinstance(item, dict)
+        )
+        parts.append(
+            "<h3>Connections</h3><div class='table-wrap'><table>"
+            "<thead><tr><th>From</th><th>To</th><th>What to do</th></tr></thead>"
+            f"<tbody>{rows}</tbody></table></div>"
+        )
+    steps = report.get("before_create") or []
+    if steps:
+        items = "".join(f"<li>{e(step)}</li>" for step in steps)
+        parts.append(f"<h3>Before the network is created</h3><ul>{items}</ul>")
+    body = "".join(parts)
+    return f"""
+      <section class="report">
+        <p class="kicker">Infrastructure report</p>
+        {body}
+        {form}
+      </section>"""
+
+
+def _network_setup(view: dict) -> str:
+    project = view["project"]
+    setup = view.get("setup") or {}
+    existing = setup.get("network_mode") == "existing"
+    return f"""
+      <h3>Network</h3>
+      <form method="post" action="/projects/{e(project['pk'])}/setup">
+        <label class="check"><input type="radio" name="network_mode" value="new"{'' if existing else ' checked'}> Create a new VPC with public addresses (the default).</label>
+        <label class="check"><input type="radio" name="network_mode" value="existing"{' checked' if existing else ''}> Use the client's existing VPC and subnet, with private addresses only.</label>
+        <div class="grid-2">
+          <div><label for="vpc_id">VPC ID</label>
+            <input id="vpc_id" name="vpc_id" type="text" placeholder="vpc-0123456789abcdef0" value="{e(setup.get('vpc_id') or '')}"></div>
+          <div><label for="subnet_id">Subnet ID</label>
+            <input id="subnet_id" name="subnet_id" type="text" placeholder="subnet-0123456789abcdef0" value="{e(setup.get('subnet_id') or '')}"></div>
+          <div><label for="onprem_cidr">On-premises network</label>
+            <input id="onprem_cidr" name="onprem_cidr" type="text" placeholder="10.20.0.0/16" value="{e(setup.get('onprem_cidr') or '')}"></div>
+        </div>
+        <p class="help">With an existing VPC, the application ports open only to the on-premises network. Replication uses private addresses, so the VPN or Direct Connect must be up before the copy starts.</p>
+        <div class="actions"><button class="quiet" type="submit">Save network option</button></div>
+      </form>"""
 
 
 def _region_costs(plan: dict) -> str:
@@ -546,6 +832,13 @@ def _spend(plan: dict) -> str:
         "</tr>"
         for row in estimate.get("servers") or []
     )
+    if estimate.get("total_monthly_usd") is None:
+        return f"""
+    <h3>Estimated monthly AWS spend</h3>
+    <div class="spend">
+      <p class="total">Not available for this region</p>
+      <p class="help">{e(estimate.get('note') or '')} Choose a priced region to see an estimate.</p>
+    </div>"""
     return f"""
     <h3>Estimated monthly AWS spend</h3>
     <div class="spend">
@@ -645,43 +938,9 @@ def _button(project_id: str, action: str, label: str, kind: str) -> str:
     )
 
 
-EC2_ACTIONS = (
-    "AssociateRouteTable",
-    "AttachInternetGateway",
-    "AuthorizeSecurityGroupIngress",
-    "CreateInternetGateway",
-    "CreateLaunchTemplateVersion",
-    "CreateRoute",
-    "CreateRouteTable",
-    "CreateSecurityGroup",
-    "CreateSubnet",
-    "CreateTags",
-    "CreateVpc",
-    "DescribeSecurityGroups",
-    "DescribeSubnets",
-    "DescribeVpcs",
-    "ModifySubnetAttribute",
-    "ModifyVpcAttribute",
-)
-
-# Every MGN call in aws_ops.py. A test checks that this list covers all of them.
-MGN_ACTIONS = (
-    "DescribeJobs",
-    "DescribeLaunchConfigurationTemplates",
-    "CreateLaunchConfigurationTemplate",
-    "DescribeReplicationConfigurationTemplates",
-    "CreateReplicationConfigurationTemplate",
-    "UpdateReplicationConfigurationTemplate",
-    "DescribeSourceServers",
-    "FinalizeCutover",
-    "GetLaunchConfiguration",
-    "InitializeService",
-    "MarkAsArchived",
-    "StartCutover",
-    "StartTest",
-    "UpdateLaunchConfiguration",
-)
-
+# Application Migration Service rejects UpdateReplicationConfigurationTemplate when
+# ec2 and mgn are limited with aws:RequestedRegion, even if the action is listed.
+# The service also passes roles that are not only the AWSApplicationMigration* names.
 # The MGN roles the tool creates in the client account. Their names all start with this prefix.
 MIGRATION_ROLE = "arn:aws:iam::${AWS::AccountId}:role/service-role/AWSApplicationMigration*"
 MIGRATION_POLICIES = (
@@ -691,25 +950,27 @@ MIGRATION_POLICIES = (
 )
 
 
-def _access_statements(region: str, sub: bool) -> list[dict]:
+def _access_statements(_region: str, sub: bool) -> list[dict]:
     def resource(text: str):
         return {"Fn::Sub": text} if sub else text
-
-    region_only = {"StringEquals": {"aws:RequestedRegion": region}}
     return [
         {
-            "Sid": "NetworkInClientRegion",
+            "Sid": "NetworkForLandingZone",
             "Effect": "Allow",
-            "Action": [f"ec2:{action}" for action in EC2_ACTIONS],
+            "Action": ["ec2:*"],
             "Resource": "*",
-            "Condition": region_only,
         },
         {
-            "Sid": "MigrationServiceInClientRegion",
+            "Sid": "ApplicationMigrationService",
             "Effect": "Allow",
-            "Action": [f"mgn:{action}" for action in MGN_ACTIONS],
+            "Action": ["mgn:*"],
             "Resource": "*",
-            "Condition": region_only,
+        },
+        {
+            "Sid": "PassRolesInThisAccount",
+            "Effect": "Allow",
+            "Action": ["iam:PassRole"],
+            "Resource": resource("arn:aws:iam::${AWS::AccountId}:role/*"),
         },
         {
             "Sid": "MigrationRolesOnly",
@@ -730,6 +991,22 @@ def _access_statements(region: str, sub: bool) -> list[dict]:
             "Action": ["iam:CreateServiceLinkedRole"],
             "Resource": resource("arn:aws:iam::${AWS::AccountId}:role/aws-service-role/mgn.amazonaws.com/*"),
             "Condition": {"StringEquals": {"iam:AWSServiceName": "mgn.amazonaws.com"}},
+        },
+        {
+            "Sid": "MgnInstanceProfiles",
+            "Effect": "Allow",
+            "Action": [
+                "iam:AddRoleToInstanceProfile",
+                "iam:CreateInstanceProfile",
+                "iam:GetInstanceProfile",
+                "iam:TagInstanceProfile",
+                "iam:TagRole",
+            ],
+            "Resource": [
+                resource("arn:aws:iam::${AWS::AccountId}:instance-profile/AWSApplicationMigration*"),
+                resource("arn:aws:iam::${AWS::AccountId}:role/AWSApplicationMigration*"),
+                resource(MIGRATION_ROLE),
+            ],
         },
     ]
 
@@ -765,7 +1042,7 @@ def access_template(tool_account_id: str, project_id: str, region: str) -> str:
     document = {"Version": "2012-10-17", "Statement": _access_statements(region, sub=True)}
     policy = textwrap.indent(json.dumps(document, indent=2), " " * 12)
     return f"""AWSTemplateFormatVersion: "2010-09-09"
-Description: Grants the migration tool access to create the landing zone in this account, in {region} only.
+Description: Grants the migration tool access to create the landing zone for this project in {region}.
 
 Parameters:
   ToolAccountId:

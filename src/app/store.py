@@ -70,6 +70,35 @@ def list_projects() -> list[dict]:
     return response.get("Items", [])
 
 
+def delete_project(project: dict) -> None:
+    """Remove the console record for one migration: servers, history, token, and list row."""
+    table = _table()
+    project_id = project["pk"]
+    keys = []
+    token = None
+    while True:
+        kwargs = {
+            "KeyConditionExpression": "pk = :pk",
+            "ExpressionAttributeValues": {":pk": project_id},
+        }
+        if token:
+            kwargs["ExclusiveStartKey"] = token
+        page = table.query(**kwargs)
+        keys.extend({"pk": item["pk"], "sk": item["sk"]} for item in page.get("Items", []))
+        token = page.get("LastEvaluatedKey")
+        if not token:
+            break
+    with table.batch_writer() as batch:
+        for key in keys:
+            batch.delete_item(Key=key)
+        agent = project.get("token") or ""
+        if agent:
+            batch.delete_item(Key={"pk": f"TOKEN#{agent}", "sk": "META"})
+        index_sk = project.get("index_sk") or ""
+        if index_sk:
+            batch.delete_item(Key={"pk": "INDEX", "sk": index_sk})
+
+
 def get_project(project_id: str) -> dict | None:
     item = _table().get_item(Key={"pk": project_id, "sk": "META"}).get("Item")
     return dict(item) if item else None
@@ -120,7 +149,16 @@ def save_role(project_id: str, role_arn: str) -> None:
 
 
 def save_plan(project_id: str, plan_json: str) -> None:
-    _update_meta(project_id, {"plan_json": plan_json, "stage": "plan_ready", "last_error": "", "advice": ""})
+    _update_meta(
+        project_id,
+        {
+            "plan_json": plan_json,
+            "stage": "plan_ready",
+            "last_error": "",
+            "advice": "",
+            "infra_report_json": "",
+        },
+    )
     project = get_project(project_id)
     if project and project.get("index_sk"):
         _table().update_item(
@@ -129,6 +167,18 @@ def save_plan(project_id: str, plan_json: str) -> None:
             ExpressionAttributeNames={"#stage": "stage"},
             ExpressionAttributeValues={":stage": "plan_ready"},
         )
+
+
+def save_setup(project_id: str, setup: dict) -> None:
+    _update_meta(project_id, {"setup_json": json.dumps(setup)})
+
+
+def save_infra_report(project_id: str, report_json: str) -> None:
+    _update_meta(project_id, {"infra_report_json": report_json, "last_error": "", "advice": ""})
+
+
+def save_chat(project_id: str, messages: list[dict], error: str = "") -> None:
+    _update_meta(project_id, {"chat_json": json.dumps(messages[-24:]), "guide_error": error})
 
 
 def save_waves(project_id: str, waves: list[dict]) -> None:
