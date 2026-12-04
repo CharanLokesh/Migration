@@ -26,7 +26,7 @@ from app.pages import (
     project_page,
     stylesheet,
 )
-from app.planner import CHECKLIST, MGN_REGIONS, MIN_DISCOVERY_DAYS, build_plan, build_waves, cross_wave_links, move_server
+from app.planner import MGN_REGIONS, MIN_DISCOVERY_DAYS, build_plan, build_waves, cross_wave_links, move_server
 
 AGENT_PATH = Path(__file__).resolve().parents[1] / "agent" / "discover.py"
 
@@ -174,7 +174,6 @@ def _act(project_id: str, action: str, body: bytes) -> tuple[int, dict, str]:
         "report": _write_report,
         "chat": _chat,
         "setup": _save_setup,
-        "checklist": _save_checklist,
         "approve": _approve,
         "refresh": _refresh,
     }
@@ -339,10 +338,6 @@ def _migration_facts(project) -> dict:
             "monthly_usd": (plan.get("cost_estimate") or {}).get("total_monthly_usd"),
             "cost_note": (plan.get("cost_estimate") or {}).get("note"),
         }
-    checklist = [
-        {"item": text, "confirmed": bool(setup["checklist"].get(key))}
-        for key, text in CHECKLIST
-    ]
     waves = []
     for wave in json.loads(project.get("waves_json") or "[]"):
         stage = wave.get("stage") or ""
@@ -380,7 +375,6 @@ def _migration_facts(project) -> dict:
             if network
             else None
         ),
-        "checklist": checklist,
         "role_saved": bool((project.get("role_arn") or "").strip()),
         "waves": waves,
         "infrastructure_report": visible_report or None,
@@ -400,7 +394,6 @@ def _screen_help(project, setup: dict, network: dict | None) -> list[str]:
             "Write the infrastructure report, or write it again.",
             "Rebuild the plan after a new check-in.",
             "Save network option. Choose a new VPC with public addresses, or the client's existing VPC and subnet.",
-            "Save checklist. All eight items are required before the network is created.",
         ]
         if (project.get("role_arn") or "").strip():
             lines.append("The account is connected. Create this network is the button that creates it. Nothing exists until then.")
@@ -416,9 +409,6 @@ def _screen_help(project, setup: dict, network: dict | None) -> list[str]:
         lines.append(
             f"The network is already created. VPC {network.get('vpc_id')}, subnet {network.get('subnet_id')}."
         )
-    confirmed = sum(1 for value in setup["checklist"].values() if value)
-    if confirmed < len(CHECKLIST) and not network:
-        lines.append("The checklist was not finished on the plan screen.")
     return lines
 
 
@@ -429,7 +419,6 @@ def _setup(project) -> dict:
         "vpc_id": stored.get("vpc_id", ""),
         "subnet_id": stored.get("subnet_id", ""),
         "onprem_cidr": stored.get("onprem_cidr", ""),
-        "checklist": stored.get("checklist", {}),
     }
 
 
@@ -462,16 +451,6 @@ def _save_setup(project, body: bytes) -> None:
     store.set_error(project["pk"], "")
 
 
-def _save_checklist(project, body: bytes) -> None:
-    fields = _form(body)
-    setup = _setup(project)
-    setup["checklist"] = {key: fields.get(key) == "yes" for key, _text in CHECKLIST}
-    store.save_setup(project["pk"], setup)
-    done = sum(1 for value in setup["checklist"].values() if value)
-    store.add_event(project["pk"], f"Checklist saved, {done} of {len(CHECKLIST)} items confirmed.")
-    store.set_error(project["pk"], "")
-
-
 def _approve(project, _body: bytes) -> None:
     if project["stage"] != "plan_ready" or not project.get("plan_json"):
         store.set_error(project["pk"], "Build a plan before creating the network.")
@@ -479,10 +458,6 @@ def _approve(project, _body: bytes) -> None:
     setup = _setup(project)
     if setup["network_mode"] == "existing" and not (setup["vpc_id"] and setup["subnet_id"] and setup["onprem_cidr"]):
         store.set_error(project["pk"], "Enter the VPC, subnet, and on-premises network before creating the network.")
-        return
-    missing = [text for key, text in CHECKLIST if not setup["checklist"].get(key)]
-    if missing:
-        store.set_error(project["pk"], f"Confirm every checklist item first. {len(missing)} still open.")
         return
     plan = json.loads(project["plan_json"])
     try:

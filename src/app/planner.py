@@ -171,19 +171,6 @@ def _costs(region: str, planned: list[dict]) -> dict:
     }
 
 
-# Items the operator confirms before the network is created. Each one is a lift-and-shift risk the tool cannot check itself.
-CHECKLIST = (
-    ("static_ip", "Servers that use fixed IP addresses have their new AWS addresses planned."),
-    ("domain", "Domain membership, Active Directory and service accounts used by these servers are reviewed."),
-    ("licences", "Software and OS licences that depend on hardware or IP address are confirmed for AWS."),
-    ("certificates", "TLS certificates and hostnames are ready for the new addresses."),
-    ("connections", "Every external connection listed in the plan is reviewed: it stays reachable from AWS, or it moves too."),
-    ("network", "The AWS network can reach AWS MGN and the on-premises network (VPN, Direct Connect, or VPC endpoints)."),
-    ("backups", "Source servers are backed up and a restore has been tested."),
-    ("window", "The client has agreed a change window and a named rollback owner."),
-)
-
-
 def external_connections(servers: list[dict]) -> list[dict]:
     """Connections to addresses that are not servers in this migration.
 
