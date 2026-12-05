@@ -11,7 +11,7 @@ import json
 import textwrap
 from pathlib import Path
 
-from app.planner import MGN_REGIONS
+from app.planner import INSTANCE_TYPE_NAMES, LAUNCH_CHOICES, MGN_REGIONS
 
 CSS = Path(__file__).parent / "static" / "app.css"
 
@@ -584,6 +584,7 @@ def _plan(view: dict) -> str:
       {_infra_report(view)}
       <div class="actions">{rebuild}</div>
       {_network_setup(view)}
+      {_launch_settings(view, editable=True)}
       {action}
     </section>"""
 
@@ -663,6 +664,66 @@ def _infra_report(view: dict) -> str:
       </section>"""
 
 
+LAUNCH_LABELS = {
+    "disposition": {"STARTED": "Start automatically", "STOPPED": "Keep stopped"},
+    "boot_mode": {"USE_SOURCE": "Same as source", "UEFI": "UEFI", "LEGACY_BIOS": "Legacy BIOS"},
+    "rightsizing": {"NONE": "Fixed size (recommended)", "BASIC": "Let MGN resize"},
+}
+
+
+def _launch_settings(view: dict, editable: bool) -> str:
+    project = view["project"]
+    plan = view.get("plan") or {}
+    servers = plan.get("servers") or []
+    if not servers:
+        return ""
+    rows = []
+    for server in servers:
+        host = server["hostname"]
+        launch = {**{"disposition": "STARTED", "copy_private_ip": False, "copy_tags": True, "boot_mode": "USE_SOURCE", "rightsizing": "NONE"}, **(server.get("launch") or {})}
+        if editable:
+            sizes = "".join(
+                f'<option value="{e(name)}"{" selected" if name == server.get("instance_type") else ""}>{e(name)}</option>'
+                for name in INSTANCE_TYPE_NAMES
+            )
+            def select(key: str) -> str:
+                return "".join(
+                    f'<option value="{e(option)}"{" selected" if option == launch[key] else ""}>{e(LAUNCH_LABELS[key][option])}</option>'
+                    for option in LAUNCH_CHOICES[key]
+                )
+            rows.append(
+                f"<tr><td>{e(host)}</td>"
+                f'<td><select name="type__{e(host)}" aria-label="Instance type for {e(host)}">{sizes}</select></td>'
+                f'<td><select name="disposition__{e(host)}" aria-label="Start for {e(host)}">{select("disposition")}</select></td>'
+                f'<td><select name="boot_mode__{e(host)}" aria-label="Boot mode for {e(host)}">{select("boot_mode")}</select></td>'
+                f'<td><select name="rightsizing__{e(host)}" aria-label="Sizing for {e(host)}">{select("rightsizing")}</select></td>'
+                f'<td><label class="check"><input type="checkbox" name="private__{e(host)}" value="yes"{" checked" if launch["copy_private_ip"] else ""}> Keep private IP</label></td>'
+                f'<td><label class="check"><input type="checkbox" name="tags__{e(host)}" value="yes"{" checked" if launch["copy_tags"] else ""}> Copy tags</label></td></tr>'
+            )
+        else:
+            rows.append(
+                f"<tr><td>{e(host)}</td><td>{e(server.get('instance_type'))}</td>"
+                f"<td>{e(LAUNCH_LABELS['disposition'][launch['disposition']])}</td>"
+                f"<td>{e(LAUNCH_LABELS['boot_mode'][launch['boot_mode']])}</td>"
+                f"<td>{e(LAUNCH_LABELS['rightsizing'][launch['rightsizing']])}</td>"
+                f"<td>{'Yes' if launch['copy_private_ip'] else 'No'}</td>"
+                f"<td>{'Yes' if launch['copy_tags'] else 'No'}</td></tr>"
+            )
+    head = "<tr><th>Server</th><th>Instance type</th><th>Start</th><th>Boot mode</th><th>Sizing</th><th>Private IP</th><th>Tags</th></tr>"
+    if editable:
+        note = "Changes apply to MGN and the EC2 launch template before the next test. They're locked once a test or switch starts."
+        body = f'<form method="post" action="/projects/{e(project["pk"])}/launch"><div class="table-wrap"><table><thead>{head}</thead><tbody>{"".join(rows)}</tbody></table></div><div class="actions"><button class="quiet" type="submit">Save launch settings</button></div></form>'
+    else:
+        note = "Locked. A test or switch has started, so launch settings can't change from here."
+        body = f'<div class="table-wrap"><table><thead>{head}</thead><tbody>{"".join(rows)}</tbody></table></div>'
+    return f"""
+      <details open>
+        <summary>Launch settings for each server</summary>
+        <p class="help">{e(note)}</p>
+        {body}
+      </details>"""
+
+
 def _network_setup(view: dict) -> str:
     project = view["project"]
     setup = view.get("setup") or {}
@@ -711,6 +772,7 @@ def _waves(view: dict) -> str:
             f"subnet {e(view['network'].get('subnet_id'))}.</p>"
         )
     commands = _replication_commands(view.get("replication_commands") or [])
+    settings_open = _launch_settings(view, editable=all(wave["stage"] == "copying" for wave in waves))
     servers = {server["hostname"]: server for server in view["servers"]}
     table_servers = _server_rows(view["servers"], show_copy=True)
     if not waves:
@@ -745,6 +807,7 @@ def _waves(view: dict) -> str:
       {made}
       {commands}
       {warning}
+      {settings_open}
       <div class="actions">{_button(project['pk'], "refresh", "Refresh status", "quiet")}</div>
     </section>
     {cards}"""

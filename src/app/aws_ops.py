@@ -12,6 +12,7 @@ import os
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 
+from app.planner import DEFAULT_LAUNCH
 from app.progress import copy_percent
 
 
@@ -527,27 +528,39 @@ def _ready_sources(project, hostnames) -> list[dict]:
     return matched
 
 
-def _apply_instance_types(project, plan: dict, matched: list[dict]) -> None:
+def registered_sources(project, hostnames: list[str]) -> list[dict]:
+    """Only the servers MGN already knows about. Used when settings change before replication starts."""
+    matched, _missing = _find_sources(project, hostnames)
+    return matched
+
+
+def apply_launch_settings(project, plan: dict, matched: list[dict]) -> None:
+    """Send each server's instance type and launch settings to MGN and to its EC2 launch template."""
     session = _session(project)
     mgn = session.client("mgn")
     ec2 = session.client("ec2")
-    sizes = {server["hostname"]: server["instance_type"] for server in plan["servers"]}
+    servers = {server["hostname"]: server for server in plan["servers"]}
     try:
         for source in matched:
-            instance_type = sizes.get(source["hostname"])
-            if not instance_type:
+            server = servers.get(source["hostname"])
+            if not server:
                 continue
-            launch = mgn.get_launch_configuration(sourceServerID=source["source_id"])
-            template_id = launch.get("ec2LaunchTemplateID")
-            if template_id:
+            launch = {**DEFAULT_LAUNCH, **(server.get("launch") or {})}
+            current = mgn.get_launch_configuration(sourceServerID=source["source_id"])
+            template_id = current.get("ec2LaunchTemplateID")
+            if template_id and server.get("instance_type"):
                 ec2.create_launch_template_version(
                     LaunchTemplateId=template_id,
                     SourceVersion="$Latest",
-                    LaunchTemplateData={"InstanceType": instance_type},
+                    LaunchTemplateData={"InstanceType": server["instance_type"]},
                 )
             mgn.update_launch_configuration(
                 sourceServerID=source["source_id"],
-                targetInstanceTypeRightSizingMethod="NONE",
+                launchDisposition=launch["disposition"],
+                targetInstanceTypeRightSizingMethod=launch["rightsizing"],
+                copyPrivateIp=bool(launch["copy_private_ip"]),
+                copyTags=bool(launch["copy_tags"]),
+                bootMode=launch["boot_mode"],
             )
     except (ClientError, BotoCoreError) as exc:
         raise _client_error(exc) from exc
@@ -559,7 +572,7 @@ def _tags(project, wave_id: str) -> dict:
 
 def start_test(project, plan: dict, hostnames: list[str], wave_id: str) -> str:
     matched = _ready_sources(project, hostnames)
-    _apply_instance_types(project, plan, matched)
+    apply_launch_settings(project, plan, matched)
     try:
         job = _session(project).client("mgn").start_test(
             sourceServerIDs=[item["source_id"] for item in matched],

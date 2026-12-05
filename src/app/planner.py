@@ -15,6 +15,21 @@ INSTANCE_TYPES = (
 )
 
 ADMIN_PORTS = {22, 3389, 5985, 5986}
+
+# Launch settings each server gets in the plan. An engineer can change them until the first test starts.
+DEFAULT_LAUNCH = {
+    "disposition": "STARTED",
+    "copy_private_ip": False,
+    "copy_tags": True,
+    "boot_mode": "USE_SOURCE",
+    "rightsizing": "NONE",
+}
+LAUNCH_CHOICES = {
+    "disposition": ("STARTED", "STOPPED"),
+    "boot_mode": ("USE_SOURCE", "UEFI", "LEGACY_BIOS"),
+    "rightsizing": ("NONE", "BASIC"),
+}
+INSTANCE_TYPE_NAMES = tuple(name for name, _vcpu, _memory in INSTANCE_TYPES)
 MIN_DISCOVERY_DAYS = 14
 HOURS_PER_MONTH = 730
 EBS_USD_PER_GB = 0.08
@@ -209,6 +224,7 @@ def build_plan(company: str, region: str, servers: list[dict], discovery_days: f
             {
                 "hostname": server["hostname"].lower(),
                 "instance_type": recommend_instance(server["cpu"], server["ram_mb"]),
+                "launch": dict(DEFAULT_LAUNCH),
                 "disk_gb": max(8, int(server["disk_gb"])),
                 "ports": open_ports,
                 "cpu_peak": round(float(server.get("cpu_peak") or 0), 1),

@@ -169,6 +169,10 @@ def save_plan(project_id: str, plan_json: str) -> None:
         )
 
 
+def save_plan_json(project_id: str, plan_json: str) -> None:
+    _update_meta(project_id, {"plan_json": plan_json})
+
+
 def save_setup(project_id: str, setup: dict) -> None:
     _update_meta(project_id, {"setup_json": json.dumps(setup)})
 

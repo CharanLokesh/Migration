@@ -27,7 +27,7 @@ from app.pages import (
     project_page,
     stylesheet,
 )
-from app.planner import MGN_REGIONS, MIN_DISCOVERY_DAYS, build_plan, build_waves, cross_wave_links, move_server
+from app.planner import INSTANCE_TYPE_NAMES, LAUNCH_CHOICES, MGN_REGIONS, MIN_DISCOVERY_DAYS, build_plan, build_waves, cross_wave_links, move_server
 
 AGENT_PATH = Path(__file__).resolve().parents[1] / "agent" / "discover.py"
 
@@ -178,6 +178,7 @@ def _act(project_id: str, action: str, body: bytes) -> tuple[int, dict, str]:
         "report": _write_report,
         "chat": _chat,
         "setup": _save_setup,
+        "launch": _save_launch,
         "approve": _approve,
         "refresh": _refresh,
     }
@@ -424,6 +425,51 @@ def _setup(project) -> dict:
         "subnet_id": stored.get("subnet_id", ""),
         "onprem_cidr": stored.get("onprem_cidr", ""),
     }
+
+
+def _save_launch(project, body: bytes) -> None:
+    if not project.get("plan_json") or project["stage"] not in {"plan_ready", "replicating"}:
+        store.set_error(project["pk"], "Launch settings are set once the plan exists.")
+        return
+    waves = json.loads(project.get("waves_json") or "[]")
+    if any(wave["stage"] != "copying" for wave in waves):
+        store.set_error(project["pk"], "Launch settings are locked once a test or switch has started.")
+        return
+    plan = json.loads(project["plan_json"])
+    fields = _form(body)
+    for server in plan["servers"]:
+        host = server["hostname"]
+        size = fields.get(f"type__{host}", server.get("instance_type", ""))
+        if size not in INSTANCE_TYPE_NAMES:
+            store.set_error(project["pk"], f"{host}: choose an instance type from the list.")
+            return
+        choices = {}
+        for key, options in LAUNCH_CHOICES.items():
+            value = fields.get(f"{key}__{host}", options[0])
+            if value not in options:
+                store.set_error(project["pk"], f"{host}: {key.replace('_', ' ')} is not a valid choice.")
+                return
+            choices[key] = value
+        server["instance_type"] = size
+        server["launch"] = {
+            "disposition": choices["disposition"],
+            "copy_private_ip": fields.get(f"private__{host}") == "yes",
+            "copy_tags": fields.get(f"tags__{host}") == "yes",
+            "boot_mode": choices["boot_mode"],
+            "rightsizing": choices["rightsizing"],
+        }
+    store.save_plan_json(project["pk"], json.dumps(plan))
+    if project["stage"] == "replicating":
+        hosts = [server["hostname"] for server in plan["servers"]]
+        try:
+            registered = aws_ops.registered_sources(project, hosts)
+            if registered:
+                aws_ops.apply_launch_settings(project, plan, registered)
+        except AwsOpError as exc:
+            store.set_error(project["pk"], f"Saved. MGN did not take the change yet. {exc}")
+            return
+    store.add_event(project["pk"], f"Launch settings saved for {len(plan['servers'])} servers.")
+    store.set_error(project["pk"], "")
 
 
 def _save_setup(project, body: bytes) -> None:

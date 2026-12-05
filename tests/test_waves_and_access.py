@@ -24,7 +24,7 @@ from botocore.exceptions import ClientError  # noqa: E402
 from app import aws_ops, store  # noqa: E402
 from app.aws_ops import AwsOpError  # noqa: E402
 from app.pages import access_template, policies  # noqa: E402
-from app.planner import build_waves, cross_wave_links, move_server  # noqa: E402
+from app.planner import build_plan, build_waves, cross_wave_links, move_server  # noqa: E402
 from app.service import dispatch  # noqa: E402
 
 PROJECT_ID = "abcdef012345"
@@ -145,7 +145,7 @@ class ReplicationGateTests(unittest.TestCase):
     def _run(self, fn, *args):
         with patch("app.aws_ops._sources", side_effect=lambda project: self.sources), patch(
             "app.aws_ops._session", return_value=self.session
-        ), patch("app.aws_ops._apply_instance_types"):
+        ), patch("app.aws_ops.apply_launch_settings"):
             return fn(self.project, *args)
 
     def test_test_is_blocked_until_every_server_is_continuous(self):
@@ -233,7 +233,7 @@ class WaveFlowTests(unittest.TestCase):
             patch("app.aws_ops.prepare_replication"),
             patch("app.aws_ops._sources", side_effect=lambda project: self._fake_sources()),
             patch("app.aws_ops._session", return_value=self.session),
-            patch("app.aws_ops._apply_instance_types"),
+            patch("app.aws_ops.apply_launch_settings"),
             patch("app.service.gemini.troubleshoot", return_value=""),
         ]
         for item in self.patches:
@@ -765,3 +765,69 @@ class ProgressTests(unittest.TestCase):
             self.assertEqual(json.loads(body)["error"], "no access")
             self.assertEqual(page[0], 200)
             self.assertIn("Live copy numbers are unavailable", page[2])
+
+
+class LaunchSettingsTests(unittest.TestCase):
+    def _project(self, stage="plan_ready"):
+        cookie = dispatch("POST", "/login", {}, b"password=dev", "http")[1]["set-cookie"].split(";")[0]
+        auth = {"cookie": cookie, "host": "127.0.0.1:8000"}
+        _s, headers, _b = dispatch("POST", "/projects", auth, b"company=A&name=B&region=ap-south-1&account_id=123456789012", "http")
+        pid = headers["location"].rsplit("/", 1)[-1]
+        plan = build_plan("A", "ap-south-1", [{"hostname": "app-01", "cpu": 2, "ram_mb": 4096, "disk_gb": 40, "ports": [443]}], 0)
+        store.save_plan(pid, json.dumps(plan))
+        store.set_stage(pid, stage)
+        return pid, auth
+
+    def test_plan_gives_every_server_default_launch_settings(self):
+        plan = build_plan("A", "ap-south-1", [{"hostname": "app-01", "cpu": 2, "ram_mb": 4096, "disk_gb": 40, "ports": [443]}], 0)
+        self.assertEqual(plan["servers"][0]["launch"]["disposition"], "STARTED")
+        self.assertEqual(plan["servers"][0]["launch"]["rightsizing"], "NONE")
+
+    def test_saves_valid_settings_and_refuses_unknown_size(self):
+        with mock_aws():
+            boto3.client("dynamodb", region_name="ap-south-1").create_table(
+                TableName="migrate",
+                AttributeDefinitions=[{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "sk", "AttributeType": "S"}],
+                KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "sk", "KeyType": "RANGE"}],
+                BillingMode="PAY_PER_REQUEST",
+            )
+            pid, auth = self._project()
+            dispatch("POST", f"/projects/{pid}/launch", auth, b"type__app-01=t9.huge&disposition__app-01=STOPPED", "http")
+            self.assertIn("choose an instance type", store.get_project(pid)["last_error"])
+            body = b"type__app-01=t3.large&disposition__app-01=STOPPED&boot_mode__app-01=UEFI&rightsizing__app-01=NONE&private__app-01=yes&tags__app-01=yes"
+            dispatch("POST", f"/projects/{pid}/launch", auth, body, "http")
+            saved = json.loads(store.get_project(pid)["plan_json"])["servers"][0]
+            self.assertEqual(saved["instance_type"], "t3.large")
+            self.assertEqual(saved["launch"], {"disposition": "STOPPED", "copy_private_ip": True, "copy_tags": True, "boot_mode": "UEFI", "rightsizing": "NONE"})
+            self.assertEqual(store.get_project(pid)["stage"], "plan_ready")
+
+    def test_locked_once_a_wave_is_testing(self):
+        with mock_aws():
+            boto3.client("dynamodb", region_name="ap-south-1").create_table(
+                TableName="migrate",
+                AttributeDefinitions=[{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "sk", "AttributeType": "S"}],
+                KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "sk", "KeyType": "RANGE"}],
+                BillingMode="PAY_PER_REQUEST",
+            )
+            pid, auth = self._project(stage="replicating")
+            store.save_waves(pid, [{"id": "wave-1", "name": "Wave 1", "groups": [], "servers": ["app-01"], "stage": "testing", "job_ids": []}])
+            dispatch("POST", f"/projects/{pid}/launch", auth, b"type__app-01=t3.large", "http")
+            self.assertIn("locked once a test or switch has started", store.get_project(pid)["last_error"])
+
+    def test_apply_sends_size_and_launch_settings_to_mgn_and_ec2(self):
+        from unittest.mock import MagicMock
+
+        session = MagicMock()
+        mgn = session.client.return_value
+        ec2 = session.client.return_value
+        mgn.get_launch_configuration.return_value = {"ec2LaunchTemplateID": "lt-1"}
+        plan = {"servers": [{"hostname": "app-01", "instance_type": "t3.large", "launch": {"disposition": "STOPPED", "copy_private_ip": True, "copy_tags": False, "boot_mode": "UEFI", "rightsizing": "NONE"}}]}
+        matched = [{"hostname": "app-01", "source_id": "s-1"}]
+        with patch("app.aws_ops._session", return_value=session):
+            aws_ops.apply_launch_settings({"pk": PROJECT_ID, "region": "ap-south-1"}, plan, matched)
+        ec2.create_launch_template_version.assert_called_once()
+        self.assertEqual(ec2.create_launch_template_version.call_args.kwargs["LaunchTemplateData"], {"InstanceType": "t3.large"})
+        mgn.update_launch_configuration.assert_called_once_with(
+            sourceServerID="s-1", launchDisposition="STOPPED", targetInstanceTypeRightSizingMethod="NONE",
+            copyPrivateIp=True, copyTags=False, bootMode="UEFI",
+        )
