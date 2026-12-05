@@ -80,6 +80,120 @@ def e(value) -> str:
     return html.escape("" if value is None else str(value))
 
 
+PAGE_SCRIPT = r"""
+document.querySelectorAll("[data-copy]").forEach(function (button) {
+  button.addEventListener("click", function () {
+    var node = document.getElementById(button.getAttribute("data-copy"));
+    if (!node) return;
+    navigator.clipboard.writeText(node.innerText).then(function () {
+      var original = button.textContent;
+      button.textContent = "Copied";
+      setTimeout(function () { button.textContent = original; }, 1400);
+    });
+  });
+});
+
+(function () {
+  var root = document.documentElement;
+  var body = document.body;
+  function remember(key, value) { try { localStorage.setItem(key, value); } catch (error) {} }
+  function stored(key) { try { return localStorage.getItem(key); } catch (error) { return null; } }
+
+  var navKey = "migrate-nav-hidden";
+  function setNav(hidden) {
+    body.classList.toggle("nav-hidden", hidden);
+    remember(navKey, hidden ? "1" : "0");
+  }
+  setNav(stored(navKey) === "1");
+  var hideNav = document.querySelector("[data-nav-toggle]");
+  if (hideNav) hideNav.addEventListener("click", function () { setNav(true); });
+  var showNav = document.querySelector("[data-nav-open]");
+  if (showNav) showNav.addEventListener("click", function () { setNav(false); });
+
+  var guide = document.getElementById("guide");
+  if (!guide) return;
+  var yKey = "migrate-guide-y";
+  var openKey = "migrate-guide-open";
+  function clampY(value) { return Math.min(0.9, Math.max(0.1, value)); }
+  function currentY() {
+    var value = parseFloat(stored(yKey) || "");
+    return isNaN(value) ? 0.5 : value;
+  }
+  function setY(value) {
+    var next = clampY(value);
+    root.style.setProperty("--guide-y", String(next));
+    remember(yKey, String(next));
+  }
+  function setOpen(open) {
+    body.classList.toggle("guide-closed", !open);
+    remember(openKey, open ? "1" : "0");
+  }
+  setY(currentY());
+  setOpen(stored(openKey) === "1");
+
+  var tab = document.querySelector("[data-guide-open]");
+  if (tab) tab.addEventListener("click", function () { setOpen(true); });
+  var close = document.querySelector("[data-guide-collapse]");
+  if (close) close.addEventListener("click", function () { setOpen(false); });
+  document.querySelectorAll("[data-guide-move]").forEach(function (button) {
+    button.addEventListener("click", function () {
+      setY(currentY() + parseInt(button.getAttribute("data-guide-move"), 10) * 0.05);
+    });
+  });
+
+  var grip = guide.querySelector("[data-guide-grip]");
+  var dragging = false;
+  grip.addEventListener("pointerdown", function (event) {
+    if (event.target.closest("button")) return;
+    dragging = true;
+    grip.setPointerCapture(event.pointerId);
+  });
+  grip.addEventListener("pointermove", function (event) {
+    if (!dragging) return;
+    setY(event.clientY / window.innerHeight);
+  });
+  grip.addEventListener("pointerup", function () { dragging = false; });
+  grip.addEventListener("pointercancel", function () { dragging = false; });
+})();
+
+function renderProgress(data) {
+  var overall = document.getElementById("overall-pct");
+  if (!overall) return;
+  overall.textContent = Math.round(data.overall);
+  document.getElementById("donut-arc").style.strokeDasharray = (314.16 * data.overall / 100).toFixed(2) + " 314.16";
+  document.getElementById("progress-updated").textContent = data.updated;
+  data.waves.forEach(function (wave) {
+    var row = document.querySelector('[data-wave="' + wave.id + '"]');
+    if (!row) return;
+    row.querySelector(".wave-pct").textContent = Math.round(wave.percent);
+    row.querySelector(".wave-bar").style.width = Math.round(wave.percent) + "%";
+    row.querySelector(".wave-label").textContent = wave.label;
+    wave.servers.forEach(function (server) {
+      var line = row.querySelector('[data-host="' + server.hostname + '"]');
+      if (!line) return;
+      line.querySelector(".copy-bar").style.width = Math.round(server.copy_pct) + "%";
+      line.querySelector(".copy-pct").textContent = Math.round(server.copy_pct) + "%";
+      line.querySelector(".prog-state").textContent = server.state_label;
+    });
+  });
+}
+
+(function () {
+  var section = document.getElementById("progress");
+  if (!section) return;
+  var url = section.getAttribute("data-progress-url");
+  function tick() {
+    if (document.hidden) return;
+    fetch(url, { credentials: "same-origin", cache: "no-store" })
+      .then(function (response) { if (!response.ok) throw new Error("status"); return response.json(); })
+      .then(renderProgress)
+      .catch(function () {});
+  }
+  setInterval(tick, 20000);
+})();
+"""
+
+
 def page(title: str, body: str, signed_in: bool = True) -> str:
     if signed_in:
         shell = f"""<div class="shell">
@@ -89,8 +203,10 @@ def page(title: str, body: str, signed_in: bool = True) -> str:
     <a href="/">Migrations</a>
     <a href="/#new">New migration</a>
   </nav>
+  <button type="button" class="ghost nav-toggle" data-nav-toggle>Hide menu</button>
   <form method="post" action="/logout" class="signout"><button class="ghost" type="submit">Sign out</button></form>
 </aside>
+<button type="button" class="menu-open" data-nav-open>Menu</button>
 <main>{body}</main>
 </div>"""
     else:
@@ -107,81 +223,7 @@ def page(title: str, body: str, signed_in: bool = True) -> str:
 </head>
 <body>
 {shell}
-<script>
-document.querySelectorAll("[data-copy]").forEach(function (button) {{
-  button.addEventListener("click", function () {{
-    var node = document.getElementById(button.getAttribute("data-copy"));
-    if (!node) return;
-    navigator.clipboard.writeText(node.innerText).then(function () {{
-      var original = button.textContent;
-      button.textContent = "Copied";
-      setTimeout(function () {{ button.textContent = original; }}, 1400);
-    }});
-  }});
-}});
-(function () {{
-  var workspace = document.getElementById("workspace");
-  if (!workspace) return;
-  var splitter = workspace.querySelector(".splitter");
-  var log = workspace.querySelector(".guide-log");
-  var widthKey = "migrate-guide-width";
-  var hiddenKey = "migrate-guide-hidden";
-  function remember(name, value) {{
-    try {{ localStorage.setItem(name, value); }} catch (error) {{}}
-  }}
-  function stored(name) {{
-    try {{ return localStorage.getItem(name); }} catch (error) {{ return null; }}
-  }}
-  function clamp(width) {{
-    var bounds = workspace.getBoundingClientRect();
-    return Math.max(300, Math.min(width, Math.round(bounds.width * 0.5)));
-  }}
-  function applyWidth(width) {{
-    var next = clamp(width);
-    workspace.style.setProperty("--guide-width", next + "px");
-    remember(widthKey, String(next));
-  }}
-  var saved = parseInt(stored(widthKey) || "", 10);
-  if (saved) applyWidth(saved);
-  if (stored(hiddenKey) === "1") workspace.classList.add("guide-hidden");
-  workspace.querySelector("[data-guide-collapse]").addEventListener("click", function () {{
-    workspace.classList.add("guide-hidden");
-    remember(hiddenKey, "1");
-  }});
-  workspace.querySelector("[data-guide-open]").addEventListener("click", function () {{
-    workspace.classList.remove("guide-hidden");
-    remember(hiddenKey, "0");
-  }});
-  if (log) log.scrollTop = log.scrollHeight;
-  var dragging = false;
-  splitter.addEventListener("pointerdown", function (event) {{
-    if (workspace.classList.contains("guide-hidden")) return;
-    dragging = true;
-    splitter.setPointerCapture(event.pointerId);
-    document.body.classList.add("resizing");
-  }});
-  splitter.addEventListener("pointermove", function (event) {{
-    if (!dragging) return;
-    var bounds = workspace.getBoundingClientRect();
-    applyWidth(bounds.right - event.clientX);
-  }});
-  function stopDrag() {{
-    dragging = false;
-    document.body.classList.remove("resizing");
-  }}
-  splitter.addEventListener("pointerup", stopDrag);
-  splitter.addEventListener("pointercancel", stopDrag);
-  splitter.addEventListener("dblclick", function () {{ applyWidth(380); }});
-  splitter.addEventListener("keydown", function (event) {{
-    var current = parseInt(getComputedStyle(workspace).getPropertyValue("--guide-width"), 10) || 380;
-    if (event.key === "ArrowLeft") current += 24;
-    else if (event.key === "ArrowRight") current -= 24;
-    else return;
-    event.preventDefault();
-    applyWidth(current);
-  }});
-}})();
-</script>
+<script>{PAGE_SCRIPT}</script>
 </body>
 </html>"""
 
@@ -304,7 +346,62 @@ def project_page(view: dict) -> str:
       <ul>{events}</ul>
     </details>
     </div>"""
-    return page(project["name"], f'<div class="workspace" id="workspace">{work}<div class="splitter" role="separator" aria-orientation="vertical" aria-label="Resize the guide" tabindex="0"></div>{_guide(view)}<button type="button" class="guide-restore" data-guide-open>Show guide</button></div>')
+    return page(
+        project["name"],
+        f'{_progress_section(view)}{work}{_guide(view)}<button type="button" class="guide-tab" data-guide-open>Guide</button>',
+    )
+
+
+def _progress_section(view: dict) -> str:
+    project = view["project"]
+    progress = view.get("progress") or {}
+    waves = progress.get("waves") or []
+    if not waves:
+        return ""
+    overall = float(progress.get("overall") or 0)
+    dash = round(314.16 * overall / 100, 2)
+    error = progress.get("error") or ""
+    note = f'<p class="alert info">Live copy numbers are unavailable right now. {e(error)}</p>' if error else ""
+    rows = "".join(_progress_wave(wave) for wave in waves)
+    return f"""
+    <section class="stage progress" id="progress" data-progress-url="/projects/{e(project['pk'])}/progress">
+      <div class="progress-top">
+        <svg class="donut" viewBox="0 0 120 120" role="img" aria-label="Overall progress">
+          <circle class="donut-track" cx="60" cy="60" r="50"></circle>
+          <circle class="donut-arc" id="donut-arc" cx="60" cy="60" r="50" style="stroke-dasharray: {dash} 314.16"></circle>
+        </svg>
+        <div>
+          <p class="kicker">Live progress</p>
+          <p class="progress-number"><span id="overall-pct">{overall:.0f}</span>%</p>
+          <p class="help">Overall, weighted by stage. Updated <span id="progress-updated">{e(progress.get('updated', ''))}</span>.</p>
+          {note}
+        </div>
+      </div>
+      <div class="progress-waves">{rows}</div>
+      <p class="help">Weights: copy 40%, test 30%, switch 20%, finish 10%. Copy numbers come from MGN and show bytes copied. They don't show whether the application works.</p>
+    </section>"""
+
+
+def _progress_wave(wave: dict) -> str:
+    servers = "".join(
+        f'<div class="prog-server" data-host="{e(server["hostname"])}">'
+        f'<span class="prog-name">{e(server["hostname"])}</span>'
+        f'<span class="bar"><span class="copy-bar" style="width: {server["copy_pct"]:.0f}%"></span></span>'
+        f'<span class="prog-pct copy-pct">{server["copy_pct"]:.0f}%</span>'
+        f'<span class="prog-state">{e(server["state_label"])}</span>'
+        "</div>"
+        for server in wave["servers"]
+    )
+    return f"""
+    <div class="prog-wave" data-wave="{e(wave['id'])}">
+      <div class="prog-head">
+        <strong>{e(wave['name'])}</strong>
+        <span class="chip wave-label">{e(wave['label'])}</span>
+        <span class="prog-pct"><span class="wave-pct">{wave['percent']:.0f}</span>%</span>
+      </div>
+      <div class="bar wide"><span class="wave-bar" style="width: {wave['percent']:.0f}%"></span></div>
+      <div class="prog-servers">{servers}</div>
+    </div>"""
 
 
 def _guide(view: dict) -> str:
@@ -321,12 +418,16 @@ def _guide(view: dict) -> str:
     alert = f'<p class="alert bad">{e(error)}</p>' if error else ""
     return f"""
     <aside class="guide" id="guide">
-      <header class="guide-bar">
+      <header class="guide-bar" data-guide-grip title="Drag to move the guide up or down">
         <div>
           <strong>Guide</strong>
           <p>This migration only. Nothing here changes AWS.</p>
         </div>
-        <button type="button" class="ghost" data-guide-collapse>Hide</button>
+        <div class="guide-moves">
+          <button type="button" class="ghost" data-guide-move="-1" aria-label="Move guide up">Up</button>
+          <button type="button" class="ghost" data-guide-move="1" aria-label="Move guide down">Down</button>
+          <button type="button" class="ghost" data-guide-collapse>Close</button>
+        </div>
       </header>
       <div class="guide-log">{log}</div>
       {alert}

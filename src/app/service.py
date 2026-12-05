@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from app import aws_ops, gemini, store
+from app.progress import compute_progress
 from app.aws_ops import AwsOpError
 from app.pages import (
     REGION_NAMES,
@@ -63,6 +64,8 @@ def dispatch(method: str, path: str, headers: dict, body: bytes, scheme: str) ->
             return _confirm_delete(project_id)
         if method == "GET" and not action:
             return _show(project_id, headers, scheme)
+        if method == "GET" and action == "progress":
+            return _progress_json(project_id)
         if method == "POST" and action == "waves" and len(parts) == 4 and parts[3] == "move":
             return _move(project_id, body)
         if method == "POST" and action == "waves" and len(parts) == 5:
@@ -143,6 +146,7 @@ def _show(project_id: str, headers: dict, scheme: str) -> tuple[int, dict, str]:
         "network": network,
         "waves": json.loads(project.get("waves_json") or "[]"),
         "setup": _setup(project),
+        "progress": _progress(project),
         "cross_links": cross_wave_links(
             json.loads(project.get("waves_json") or "[]"), plan["dependencies"] if plan else []
         ),
@@ -609,6 +613,30 @@ def _wave(project_id: str, wave_id: str, step: str, body: bytes) -> tuple[int, d
     if all(item["stage"] == "verified" for item in waves) and project.get("stage") != "finished":
         store.set_stage(project_id, "finished")
     return _redirect(where)
+
+
+def _progress(project: dict) -> dict:
+    waves = json.loads(project.get("waves_json") or "[]")
+    updated = store.now()
+    if not waves:
+        return {"overall": 0.0, "waves": [], "error": "", "updated": updated}
+    hostnames = [host for wave in waves for host in wave["servers"]]
+    try:
+        hosts = aws_ops.live_status(project, hostnames)
+        error = ""
+    except AwsOpError as exc:
+        hosts, error = {}, str(exc)
+    data = compute_progress(waves, hosts)
+    data["error"] = error
+    data["updated"] = updated
+    return data
+
+
+def _progress_json(project_id: str) -> tuple[int, dict, str]:
+    project = store.get_project(project_id)
+    if project is None:
+        return 404, {"content-type": "text/plain; charset=utf-8"}, "Migration not found"
+    return 200, {"content-type": "application/json; charset=utf-8", "cache-control": "no-store"}, json.dumps(_progress(project))
 
 
 def _migration_is_live(project: dict) -> bool:

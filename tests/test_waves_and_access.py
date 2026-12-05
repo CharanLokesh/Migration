@@ -672,3 +672,96 @@ class DeleteMigrationTests(unittest.TestCase):
         self.assertEqual(ec2.describe_subnets(SubnetIds=[subnet_id])["Subnets"][0]["SubnetId"], subnet_id)
         with self.assertRaises(ClientError):
             ec2.describe_security_groups(GroupIds=[group_id])
+
+
+class ProgressTests(unittest.TestCase):
+    def test_copy_percent_adds_up_every_disk(self):
+        from app.progress import copy_percent
+
+        self.assertEqual(copy_percent({"replicatedDisks": [
+            {"totalStorageBytes": 100, "replicatedStorageBytes": 50},
+            {"totalStorageBytes": 300, "replicatedStorageBytes": 150},
+        ]}), 50.0)
+        self.assertEqual(copy_percent({}), 0.0)
+        self.assertEqual(copy_percent({"replicatedDisks": [{"totalStorageBytes": 100, "replicatedStorageBytes": 99}]}), 99.0)
+        self.assertEqual(copy_percent({"replicatedDisks": [{"totalStorageBytes": 10, "replicatedStorageBytes": 99}]}), 100.0)
+
+    def test_wave_percent_follows_stage_and_mgn_state(self):
+        from app.progress import compute_progress
+
+        waves = [
+            {"id": "wave-1", "name": "Wave 1", "stage": "copying", "servers": ["db-01"]},
+            {"id": "wave-2", "name": "Wave 2", "stage": "testing", "servers": ["web-01"]},
+            {"id": "wave-3", "name": "Wave 3", "stage": "verified", "servers": ["app-01"]},
+        ]
+        hosts = {
+            "db-01": {"copy_pct": 50.0, "lifecycle_state": "CONTINUOUS"},
+            "web-01": {"copy_pct": 100.0, "lifecycle_state": "TESTING"},
+            "app-01": {"copy_pct": 100.0, "lifecycle_state": "CUTOVER"},
+        }
+        data = compute_progress(waves, hosts)
+        percents = {row["id"]: row["percent"] for row in data["waves"]}
+        self.assertEqual(percents["wave-1"], 20.0)
+        self.assertEqual(percents["wave-2"], 55.0)
+        self.assertEqual(percents["wave-3"], 100.0)
+        self.assertEqual(data["overall"], round((20 + 55 + 100) / 3, 1))
+
+        hosts["web-01"]["lifecycle_state"] = "READY_FOR_CUTOVER"
+        self.assertEqual(compute_progress(waves, hosts)["waves"][1]["percent"], 70.0)
+
+    def test_empty_plan_has_zero_progress(self):
+        from app.progress import compute_progress
+
+        self.assertEqual(compute_progress([], {})["overall"], 0.0)
+
+    def test_progress_endpoint_and_section_render(self):
+        from unittest.mock import patch
+
+        with mock_aws():
+            boto3.client("dynamodb", region_name="ap-south-1").create_table(
+                TableName="migrate",
+                AttributeDefinitions=[{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "sk", "AttributeType": "S"}],
+                KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "sk", "KeyType": "RANGE"}],
+                BillingMode="PAY_PER_REQUEST",
+            )
+            cookie = dispatch("POST", "/login", {}, b"password=dev", "http")[1]["set-cookie"].split(";")[0]
+            auth = {"cookie": cookie, "host": "127.0.0.1:8000"}
+            _s, headers, _b = dispatch("POST", "/projects", auth, b"company=A&name=B&region=ap-south-1&account_id=123456789012", "http")
+            pid = headers["location"].rsplit("/", 1)[-1]
+            store.save_waves(pid, [{"id": "wave-1", "name": "Wave 1", "groups": ["Move Group 1"], "servers": ["db-01"], "stage": "copying", "job_ids": []}])
+            fake = {"db-01": {"copy_pct": 25.0, "lifecycle_state": "INITIAL_SYNC", "replication_state": "INITIAL_SYNC"}}
+            with patch("app.aws_ops.live_status", return_value=fake):
+                status, _h, body = dispatch("GET", f"/projects/{pid}/progress", auth, b"", "http")
+                self.assertEqual(status, 200)
+                data = json.loads(body)
+                self.assertEqual(data["waves"][0]["percent"], 10.0)
+                page = dispatch("GET", f"/projects/{pid}", auth, b"", "http")[2]
+            self.assertIn('id="progress"', page)
+            self.assertIn(f"/projects/{pid}/progress", page)
+            self.assertIn("data-guide-grip", page)
+            self.assertIn("data-nav-toggle", page)
+            self.assertIn("Move guide up", page)
+
+    def test_mgn_error_still_renders_the_page(self):
+        from unittest.mock import patch
+        from app.aws_ops import AwsOpError
+
+        with mock_aws():
+            boto3.client("dynamodb", region_name="ap-south-1").create_table(
+                TableName="migrate",
+                AttributeDefinitions=[{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "sk", "AttributeType": "S"}],
+                KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "sk", "KeyType": "RANGE"}],
+                BillingMode="PAY_PER_REQUEST",
+            )
+            cookie = dispatch("POST", "/login", {}, b"password=dev", "http")[1]["set-cookie"].split(";")[0]
+            auth = {"cookie": cookie, "host": "127.0.0.1:8000"}
+            _s, headers, _b = dispatch("POST", "/projects", auth, b"company=A&name=B&region=ap-south-1&account_id=123456789012", "http")
+            pid = headers["location"].rsplit("/", 1)[-1]
+            store.save_waves(pid, [{"id": "wave-1", "name": "Wave 1", "groups": ["Move Group 1"], "servers": ["db-01"], "stage": "copying", "job_ids": []}])
+            with patch("app.aws_ops.live_status", side_effect=AwsOpError("no access")):
+                status, _h, body = dispatch("GET", f"/projects/{pid}/progress", auth, b"", "http")
+                page = dispatch("GET", f"/projects/{pid}", auth, b"", "http")
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)["error"], "no access")
+            self.assertEqual(page[0], 200)
+            self.assertIn("Live copy numbers are unavailable", page[2])

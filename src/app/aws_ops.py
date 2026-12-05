@@ -12,6 +12,8 @@ import os
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 
+from app.progress import copy_percent
+
 
 class AwsOpError(Exception):
     pass
@@ -449,6 +451,22 @@ def servers_for_replication(servers: list) -> list:
     return [server for server in servers if classify_os(server.get("os_name") or "") != "mac"]
 
 
+def live_status(project, hostnames: list[str]) -> dict:
+    """Copy and lifecycle numbers per server, for the progress page. Read-only."""
+    matched, missing = _find_sources(project, hostnames)
+    status = {
+        item["hostname"]: {
+            "copy_pct": item["copy_pct"],
+            "lifecycle_state": item["lifecycle_state"],
+            "replication_state": item["replication_state"],
+        }
+        for item in matched
+    }
+    for host in missing:
+        status[host] = {"copy_pct": 0.0, "lifecycle_state": "", "replication_state": ""}
+    return status
+
+
 def _find_sources(project, hostnames) -> tuple[list[dict], list[str]]:
     """Source servers in MGN for these hostnames, and the hostnames MGN has not seen yet."""
     wanted = {str(name).lower() for name in hostnames}
@@ -468,6 +486,7 @@ def _find_sources(project, hostnames) -> tuple[list[dict], list[str]]:
                 "source_id": source["sourceServerID"],
                 "replication_state": source.get("dataReplicationInfo", {}).get("dataReplicationState", ""),
                 "lifecycle_state": source.get("lifeCycle", {}).get("state", ""),
+                "copy_pct": copy_percent(source.get("dataReplicationInfo")),
                 "tested": bool(source.get("lifeCycle", {}).get("lastTest", {}).get("initiated")),
                 "test_finalized": bool(source.get("lifeCycle", {}).get("lastTest", {}).get("finalized")),
             }

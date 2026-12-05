@@ -254,8 +254,8 @@ class FlowTests(unittest.TestCase):
         project_id = headers["location"].rsplit("/", 1)[-1]
         _status, _headers, page = dispatch("GET", f"/projects/{project_id}", self._auth(), b"", "http")
         self.assertIn("This migration only. Nothing here changes AWS.", page)
-        self.assertIn("Resize the guide", page)
-        self.assertIn("Show guide", page)
+        self.assertIn("data-guide-grip", page)
+        self.assertIn("data-guide-open", page)
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("GROQ_API_KEY", None)
             status, headers, _body = dispatch(
