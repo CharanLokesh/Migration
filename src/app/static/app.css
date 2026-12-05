@@ -624,3 +624,97 @@ body.resizing { cursor: col-resize; user-select: none; }
 .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .grid-2 label { margin-top: 10px; }
 @media (max-width: 800px) { .grid-2 { grid-template-columns: 1fr; } }
+
+/* Sidebar can be hidden; the guide is a drawer on the left, moved up and down. */
+:root { --guide-y: 0.5; --sidebar-w: 232px; }
+.shell { grid-template-columns: var(--sidebar-w) minmax(0, 1fr); }
+body.nav-hidden { --sidebar-w: 0px; }
+body.nav-hidden .shell { grid-template-columns: minmax(0, 1fr); }
+body.nav-hidden .sidebar { display: none; }
+.nav-toggle { margin-top: 8px; align-self: flex-start; color: #94a3b8; font-size: 13px; padding: 4px 8px; }
+.nav-toggle:hover { color: #fff; background: #1e293b; }
+.menu-open {
+  display: none;
+  position: fixed;
+  top: 12px;
+  left: 12px;
+  z-index: 30;
+  height: 34px;
+  padding: 0 12px;
+  border-radius: 8px;
+  border: 1px solid var(--line-strong);
+  background: #fff;
+  color: var(--ink);
+  font-weight: 600;
+  font-size: 14px;
+  cursor: pointer;
+  box-shadow: var(--shadow);
+}
+body.nav-hidden .menu-open { display: inline-flex; align-items: center; }
+
+.guide {
+  position: fixed;
+  left: calc(var(--sidebar-w) + 16px);
+  top: calc(var(--guide-y) * 100vh);
+  transform: translateY(-50%);
+  width: min(360px, calc(100vw - var(--sidebar-w) - 32px));
+  height: min(640px, 80vh);
+  z-index: 25;
+  border-radius: 12px;
+}
+body.guide-closed .guide { display: none; }
+.guide-bar { cursor: grab; touch-action: none; }
+.guide-bar:active { cursor: grabbing; }
+.guide-moves { display: flex; gap: 2px; align-items: center; flex: none; }
+.guide-moves .ghost { height: 30px; padding: 0 6px; font-size: 13px; }
+.guide-tab {
+  display: none;
+  position: fixed;
+  left: var(--sidebar-w);
+  top: calc(var(--guide-y) * 100vh);
+  transform: translateY(-50%);
+  z-index: 24;
+  writing-mode: vertical-rl;
+  padding: 14px 8px;
+  border: 1px solid var(--line-strong);
+  border-left: 0;
+  border-radius: 0 8px 8px 0;
+  background: #fff;
+  color: var(--ink);
+  font-weight: 650;
+  font-size: 13px;
+  cursor: pointer;
+  box-shadow: var(--shadow);
+}
+body.guide-closed .guide-tab { display: block; }
+
+/* Live progress */
+.progress { margin-bottom: 16px; }
+.progress-top { display: flex; gap: 20px; align-items: center; }
+.donut { width: 120px; height: 120px; flex: none; transform: rotate(-90deg); }
+.donut-track { fill: none; stroke: var(--line); stroke-width: 12; }
+.donut-arc { fill: none; stroke: var(--accent); stroke-width: 12; stroke-linecap: round; transition: stroke-dasharray 0.6s ease; }
+.progress-number { font-size: 40px; font-weight: 700; letter-spacing: -0.03em; line-height: 1; margin: 4px 0 6px; }
+.progress-waves { display: grid; gap: 12px; margin-top: 18px; }
+.prog-wave { border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; }
+.prog-head { display: flex; align-items: center; gap: 10px; }
+.prog-head strong { flex: 1; }
+.prog-pct { font-variant-numeric: tabular-nums; color: var(--ink-2); font-weight: 600; font-size: 13px; }
+.bar { display: block; height: 8px; background: var(--bg); border: 1px solid var(--line); border-radius: 999px; overflow: hidden; }
+.bar > span { display: block; height: 100%; background: var(--accent); border-radius: 999px; transition: width 0.6s ease; }
+.bar.wide { margin: 10px 0; }
+.prog-servers { display: grid; gap: 6px; }
+.prog-server { display: grid; grid-template-columns: minmax(96px, 0.9fr) minmax(90px, 2fr) 44px minmax(110px, 1fr); gap: 10px; align-items: center; font-size: 13px; }
+.prog-name { font-weight: 600; color: var(--ink); }
+.prog-state { color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+@media (max-width: 900px) {
+  :root { --sidebar-w: 0px; }
+  .shell, body.nav-hidden .shell { grid-template-columns: minmax(0, 1fr); }
+  body.nav-hidden { --sidebar-w: 0px; }
+  .guide { left: 12px; width: calc(100vw - 24px); }
+  .guide-tab { left: 0; }
+  .progress-top { flex-direction: column; align-items: flex-start; }
+  .prog-server { grid-template-columns: 1fr 44px; }
+  .prog-server .bar, .prog-server .prog-state { grid-column: 1 / -1; }
+}
